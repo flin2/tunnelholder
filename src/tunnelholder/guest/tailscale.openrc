@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+description="Tailscale holder (official stable binaries)"
+command="/usr/local/lib/tailscale/current/tailscaled"
+command_args="--state=/var/lib/tailscale/tailscaled.state --socket=/run/tailscale/tailscaled.sock --port=@UDP_PORT@ --no-logs-no-support"
+command_user="root:root"
+command_background=yes
+supervisor="supervise-daemon"
+pidfile="/run/tailscale.pid"
+output_log="/var/log/tailscaled.log"
+error_log="/var/log/tailscaled.log"
+export TS_DEBUG_FIREWALL_MODE="nftables"
+
+depend() {
+    need net
+    after tunnelholder-firewall
+    use logger
+}
+
+start_pre() {
+    modprobe tun || return 1
+    checkpath -d -m 0700 -o root:root /var/lib/tailscale || return 1
+    checkpath -d -m 0755 -o root:root /run/tailscale || return 1
+    checkpath -f -m 0640 -o root:root /var/log/tailscaled.log
+}

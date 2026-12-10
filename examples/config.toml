@@ -1,0 +1,53 @@
+default_holder = "vm"
+
+[holder.vm]                       # a small VM on this computer
+kind = "lima"
+cpus = 1
+memory = "1GiB"
+disk = "4GiB"
+ssh_port = 2223                   # loopback port for managing the VM
+
+[holder.office]                   # an existing Linux machine
+kind = "ssh"
+ssh = "office-vm"                 # any SSH alias, including one generated below
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[tunnel.lab]
+kind = "globalprotect"
+server = "gp.example.org"
+user = "alice@example.org"        # optional: warn when the login is for someone else
+entry = "gateway"                 # "portal" (default) or "gateway"
+legacy_tls = true                 # see "Provider Options"
+
+[tunnel.tailnet]
+kind = "tailscale"
+device = "{client}-{holder}"      # device name at enrollment
+
+[destination.cluster]
+host = "login.example.edu"
+user = "alice"
+tunnel = "campus"                 # omit for a server reachable without a tunnel
+routes = ["direct", "vm", "office"]
+key = "research"
+
+[destination.store]
+host = "store.example.org"
+user = "alice"
+tunnel = "lab"                    # routes default to the default holder
+
+[destination.office]
+host = "100.64.0.10"
+user = "alice"
+tunnel = "tailnet"
+routes = ["vm"]
+
+[key.research]
+file = "~/.ssh/id_ed25519_research"
+lifetime = "7d"
+
+[ssh]
+persist = "12h"                   # how long an idle shared connection stays
+# identity_agent = "/run/user/%i/openssh_agent"

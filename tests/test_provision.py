@@ -1,0 +1,529 @@
+import hashlib
+import json
+import shlex
+import shutil
+import subprocess
+import sys
+from importlib.resources import files
+from zipfile import ZipFile
+
+import pytest
+
+from tunnelholder import __version__, paths
+from tunnelholder.config import load_config
+from tunnelholder.holder import interface, provision
+from tunnelholder.ssh.render import render_text
+
+_CONFIG = """
+default_holder = "vm"
+
+[holder.vm]
+kind = "lima"
+ssh_port = 2223
+
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.org"
+
+[holder.lab]
+kind = "local"
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.lab]
+host = "lab.example.org"
+tunnel = "campus"
+routes = ["{route}"]
+"""
+_FIREWALL = files("tunnelholder.guest").joinpath("firewall.nft").read_bytes()
+_UPDATER = "/usr/local/sbin/tunnelholder-tailscale-update"
+# A tailnet expected on the Lima holder, with its own UDP port.
+_TAILNET = """
+[tunnel.tailnet]
+kind = "tailscale"
+udp_port = 41642
+
+[destination.desk]
+host = "100.64.0.9"
+tunnel = "tailnet"
+routes = ["vm"]
+"""
+_APK = "sudo -n apk add openconnect vpn-slice bind-tools"
+# A stanza of the user's own for the Lima alias, read before the generated ones.
+_OTHER_VM = "Host vm\n    HostName office.example.org\n    Port 2202\n\n"
+
+
+@pytest.fixture
+def configure(th_env):
+    env, _ = th_env
+    path = paths.config_path(env)
+    path.parent.mkdir(parents=True)
+
+    def load(route="vm", user_ssh="", generated=True, extra=""):
+        path.write_text(_CONFIG.format(route=route) + extra, encoding="utf-8")
+        config = load_config(path, env=env)
+        # ssh -G reads this file through -F, as after th ssh install.
+        ssh = paths.ssh_config_path(env)
+        ssh.parent.mkdir(exist_ok=True)
+        ssh.write_text(
+            user_ssh + (render_text(config, env) if generated else ""),
+            encoding="utf-8",
+        )
+        return config
+
+    return load
+
+
+def _ssh_calls(calls):
+    return [
+        call
+        for call in calls()
+        if call["program"] == "ssh" and "-G" not in call["args"]
+    ]
+
+
+def _commands(calls):
+    return [shlex.split(call["args"][-1])[-1] for call in _ssh_calls(calls)]
+
+
+def _remote(script):
+    return shlex.join(["exec", "/bin/sh", "-c", script])
+
+
+def _hello(interface_version=interface.INTERFACE_VERSION, version=__version__):
+    return json.dumps({"interface": interface_version, "version": version}) + "\n"
+
+
+def _lima_replies(config, env):
+    return {
+        _remote(_APK): {},
+        _remote(provision._FIREWALL_INSTALL): {"read_stdin": True},
+        _remote(provision._LIMA_INSTALL): {"read_stdin": True},
+        interface.session_args(config, "vm", "hello", env=env)[-1]: {
+            "stdout": _hello()
+        },
+    }
+
+
+def _loopback_install(loopback_holder):
+    home = loopback_holder("office.example.org")
+    # The loopback's PATH contains only its fixture directories.
+    for name in ("cat", "chmod", "mkdir", "mktemp", "mv", "rm", "tee"):
+        (home / "bin" / name).symlink_to(shutil.which(name))
+    return home
+
+
+def _run_script(home, script, data):
+    """Run an install script as the holder's login shell would, in its test home."""
+    env = {
+        "HOME": str(home),
+        "PATH": str(home / "bin"),
+        "TMPDIR": str(home / "tmp"),
+        "LC_ALL": "C",
+    }
+    command = ["/bin/sh", "-c", script]
+    return subprocess.run(command, env=env, input=data, capture_output=True)
+
+
+def _moved(script, target, path):
+    """Point a script's system target at a path in the holder's test home."""
+    assert script.count(f"target={target};") == 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return script.replace(f"target={target};", f"target={shlex.quote(str(path))};")
+
+
+def test_archive_is_reproducible_and_runs_in_an_isolated_python(th_env):
+    env, _ = th_env
+    with provision.build_archive(env) as first, provision.build_archive(env) as second:
+        assert first.parent.stat().st_mode & 0o777 == 0o700
+        assert first.read_bytes() == second.read_bytes()
+        with ZipFile(first) as archive:
+            assert archive.read("tunnelholder/guest/firewall.nft") == _FIREWALL
+            assert "tunnelholder/config/example.toml" in archive.namelist()
+        python = getattr(sys, "_base_executable", sys.executable)
+
+        def run(*args):
+            return subprocess.check_output([python, "-I", first, *args], env=env)
+
+        assert run("--version") == f"tunnelholder {__version__}\n".encode()
+        hello = json.loads(run("agent", "hello"))
+        assert hello["version"] == __version__
+        assert hello["interface"] == interface.INTERFACE_VERSION
+    assert not first.exists()
+
+
+@pytest.mark.parametrize("route", ["vm", "office"])
+def test_lima_provision(th_env, configure, state, calls, run_th, route):
+    env, _ = th_env
+    config = configure(route)
+    replies = _lima_replies(config, env)
+    state.update(lambda data: data["hosts"].update(vm=replies))
+    target, options = interface.ssh_options(config, "vm", env=env)
+    with provision.build_archive(env) as archive:
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    result = run_th("holder", "provision")
+    assert result.returncode == 0, result.stderr
+    commands = _commands(calls)
+    assert commands[:-3] == ([_APK] if route == "vm" else [])
+    firewall, install, hello = commands[-3:]
+    assert firewall.index("sudo -n nft -c -f") < firewall.index(
+        "sudo -n install -m 644"
+    )
+    assert "sudo -n rc-service tunnelholder-firewall start" in firewall
+    assert "sudo -n nft -f" in firewall
+    assert "sudo -n rc-update add tunnelholder-firewall boot" in firewall
+    assert "target=/etc/nftables.d/tunnelholder.nft" in firewall
+    assert 'sudo -n mktemp -d "${target}.XXXXXXXX"' in install
+    assert "target=/usr/local/bin/tunnelholder" in install
+    assert install.index('"$archive" --version') < install.index(
+        "sudo -n install -m 755"
+    )
+    assert hello == "hello"
+    for call in _ssh_calls(calls):
+        args = call["args"]
+        end = args.index("--")
+        assert args[end - len(options) : end] == options
+        assert args[end + 1] == target == "vm"
+    firewall_call, copy_call, hello_call = _ssh_calls(calls)[-3:]
+    assert firewall_call["stdin"].encode() == _FIREWALL
+    assert copy_call["stdin_sha256"] == digest
+    assert "stdin" not in copy_call
+    assert "-n" in hello_call["args"]
+
+
+@pytest.mark.parametrize("generated", [True, False])
+@pytest.mark.parametrize("verb", ["provision", "create"])
+def test_lima_alias_reaching_another_machine(
+    th_env, configure, state, calls, run_th, verb, generated
+):
+    env, _ = th_env
+    # The stand-in would answer every step, as the other machine might.
+    replies = _lima_replies(configure(), env)
+    state.update(lambda data: data["hosts"].update(vm=replies))
+    configure(user_ssh=_OTHER_VM, generated=generated)
+    result = run_th("holder", verb, "vm")
+    assert result.returncode == 1
+    assert "SSH alias 'vm' does not reach Lima holder 'vm'" in result.stderr
+    assert "hostname 'office.example.org', expected '127.0.0.1'" in result.stderr
+    assert "th ssh install" in result.stderr
+    # ssh -G alone ran: no session reached the remote side, and create built nothing.
+    assert _ssh_calls(calls) == []
+    assert {call["program"] for call in calls()} <= {"ssh", "limactl"}
+    limactl = [call["args"] for call in calls() if call["program"] == "limactl"]
+    assert not any("start" in args for args in limactl)
+    assert "th-vm" not in state.load()["instances"]
+
+
+@pytest.mark.parametrize("verb", ["provision", "update"])
+def test_ssh_copy_and_update_in_loopback(
+    th_env, configure, loopback_holder, calls, run_th, verb
+):
+    env, _ = th_env
+    config = configure("office")
+    home = _loopback_install(loopback_holder)
+    destination = home / ".local/bin/tunnelholder"
+    destination.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' '{_hello(version='0.0.1').strip()}'\n"
+    )
+    target, options = interface.ssh_options(config, "office", env=env)
+    _, read_only = interface.ssh_options(config, "office", read_only=True, env=env)
+
+    result = run_th("holder", verb, "office")
+    assert result.returncode == 0, result.stderr
+    assert destination.stat().st_mode & 0o777 == 0o755
+    assert list(destination.parent.iterdir()) == [destination]
+    with provision.build_archive(env) as archive:
+        assert destination.read_bytes() == archive.read_bytes()
+    expected = [provision._SSH_INSTALL, "hello"]
+    expected.insert(0, "python3 --version")
+    if verb == "update":
+        expected.insert(0, "hello")
+        # The update ends with the Tailscale step, in a read-only session.
+        expected.append("tailscale version")
+    assert _commands(calls) == expected
+    for call, command in zip(_ssh_calls(calls), expected, strict=True):
+        args = call["args"]
+        end = args.index("--")
+        shared = read_only if command == "tailscale version" else options
+        assert args[end - len(shared) : end] == shared
+        assert args[end + 1] == target == "alice@office.example.org"
+        assert not any(
+            command in args[-1] for command in ("nft", "rc-update", "rc-service", "apk")
+        )
+    assert not any(
+        call["program"] in {"nft", "rc-update", "rc-service", "apk"} for call in calls()
+    )
+
+
+def test_ssh_validation_failure_preserves_install(configure, loopback_holder, run_th):
+    configure()
+    home = _loopback_install(loopback_holder)
+    destination = home / ".local/bin/tunnelholder"
+    previous = destination.read_bytes()
+    python = home / "bin/python3"
+    python.write_text(
+        '#!/bin/sh\n[ "$1" = --version ] || exit 7\nprintf "Python 3.11.0\\n"\n',
+        encoding="utf-8",
+    )
+    result = run_th("holder", "provision", "office")
+    assert result.returncode == 1
+    assert "install TunnelHolder" in result.stderr
+    assert destination.read_bytes() == previous
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("kind", ["ssh", "lima"])
+def test_empty_upload_keeps_previous_copy(loopback_holder, kind):
+    home = _loopback_install(loopback_holder)
+    destination = home / ".local/bin/tunnelholder"
+    script = provision._SSH_INSTALL
+    if kind == "lima":
+        destination = home / "usr/local/bin/tunnelholder"
+        script = _moved(
+            provision._LIMA_INSTALL, "/usr/local/bin/tunnelholder", destination
+        )
+        destination.write_bytes((home / ".local/bin/tunnelholder").read_bytes())
+    previous = destination.read_bytes()
+    result = _run_script(home, script, b"")
+    assert result.returncode == 1
+    assert destination.read_bytes() == previous
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_rule_write_replaces_rules_whole(loopback_holder, calls, full):
+    home = _loopback_install(loopback_holder)
+    rules = home / "etc/nftables.d/tunnelholder.nft"
+    script = _moved(
+        provision._FIREWALL_INSTALL, "/etc/nftables.d/tunnelholder.nft", rules
+    )
+    # The guest has the service from its definition.
+    (home / "etc/init.d").mkdir(parents=True)
+    (home / "etc/init.d/tunnelholder-firewall").touch()
+    previous = b"# previous rules\n"
+    rules.write_bytes(previous)
+    if full:
+        # The write stops partway and install fails.
+        (home / "bin/install").unlink()
+        (home / "bin/install").write_text(
+            '#!/bin/sh\nprintf "table inet" > "$4"\nexit 1\n', encoding="utf-8"
+        )
+        (home / "bin/install").chmod(0o700)
+    result = _run_script(home, script, _FIREWALL)
+    assert result.returncode == (1 if full else 0), result.stderr
+    # The script stops at the interrupted write, not before it.
+    commands = [call["args"][1] for call in calls() if call["program"] == "sudo"]
+    assert commands == ["nft", "mktemp", "install"] + (
+        ["rm"] if full else ["mv", "rc-service", "rc-service", "rc-update"]
+    )
+    assert rules.read_bytes() == (previous if full else _FIREWALL)
+    assert list(rules.parent.iterdir()) == [rules]
+    if not full:
+        assert rules.stat().st_mode & 0o777 == 0o644
+        assert ["add", "tunnelholder-firewall", "boot"] in [
+            call["args"] for call in calls() if call["program"] == "rc-update"
+        ]
+
+
+def test_tailnet_added_after_create(configure, loopback_holder, state, calls, run_th):
+    # The guest was created before the tailnet was configured for it.
+    home = loopback_holder("vm")
+    for tool in ("chmod", "mkdir", "mktemp", "mv", "rm", "tee"):
+        (home / "bin" / tool).symlink_to(shutil.which(tool))
+    configure("office", extra=_TAILNET)
+    replies = {
+        _remote(provision._FIREWALL_INSTALL): {"read_stdin": True},
+        # The guest's updater would download Tailscale.
+        _remote(provision._TAILSCALE_ENABLE): {},
+        _remote(provision._LIMA_INSTALL): {"read_stdin": True},
+    }
+    state.update(
+        lambda data: (
+            data["hosts"]["vm"].update(replies),
+            data["instances"].update({"th-vm": {"status": "Running"}}),
+            data.update(backend_state="Running"),
+        )
+    )
+    before = run_th("holder", "start")
+    assert before.returncode == 1
+    assert "Could not check or start Tailscale on 'vm'" in before.stderr
+    assert "If Tailscale is not installed there, run th holder provision vm." in (
+        before.stderr
+    )
+
+    provisioned = run_th("holder", "provision")
+    assert provisioned.returncode == 0, provisioned.stderr
+    service = home / "etc/init.d/tailscale"
+    assert "--port=41642 " in service.read_text(encoding="utf-8")
+    assert service.stat().st_mode & 0o777 == 0o755
+    updater = home / _UPDATER.lstrip("/")
+    guest = files("tunnelholder.guest")
+    assert updater.read_bytes() == guest.joinpath("tailscale-update").read_bytes()
+    assert updater.stat().st_mode & 0o777 == 0o755
+    sessions = _commands(calls)
+    assert sessions[sessions.index(provision._FIREWALL_INSTALL) :] == [
+        provision._FIREWALL_INSTALL,
+        provision._file_install("/etc/init.d/tailscale", "755"),
+        provision._file_install(_UPDATER, "755"),
+        provision._TAILSCALE_ENABLE,
+        provision._LIMA_INSTALL,
+        "hello",
+    ]
+
+    after = run_th("holder", "start")
+    assert after.returncode == 0, after.stderr
+    assert state.load()["services"]["tailscale"] == "started"
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_tailscale_enable_installs_only_when_absent(
+    th_env, configure, loopback_holder, calls, monkeypatch, installed
+):
+    env, _ = th_env
+    home = _loopback_install(loopback_holder)
+    binary = home / "usr/local/lib/tailscale/current/tailscale"
+    script = provision._TAILSCALE_ENABLE.replace(
+        "/usr/local/lib/tailscale/current/tailscale", shlex.quote(str(binary))
+    )
+    if installed:
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+    updater = home / _UPDATER.lstrip("/")
+    updater.parent.mkdir(parents=True)
+    record = home / "updater.args"
+    updater.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" > {shlex.quote(str(record))}\n"
+    )
+    updater.chmod(0o755)
+    result = _run_script(home, script, b"")
+    assert result.returncode == 0, result.stderr
+    assert record.exists() is not installed
+    if not installed:
+        assert record.read_text() == "--install-only\n"
+    assert ["add", "tailscale", "default"] in [
+        call["args"] for call in calls() if call["program"] == "rc-update"
+    ]
+
+    # The step that sends it waits as long as the updater may take.
+    sent = []
+
+    def remote(target, options, command, env, data=None, *, timeout=180):
+        sent.append((command, timeout))
+        return subprocess.CompletedProcess([], 0, b"", b"")
+
+    monkeypatch.setattr(provision, "_remote", remote)
+    config = configure("office", extra=_TAILNET)
+    provision._install_tailscale(config, "vm", "vm", [], env)
+    assert sent[-1] == (provision._TAILSCALE_ENABLE, provision.UPDATER_TIMEOUT)
+    assert [limit for _, limit in sent[:-1]] == [180, 180]
+
+
+@pytest.mark.parametrize(("python", "code"), [("Python 3.10.12\n", 0), ("", 127)])
+def test_ssh_requires_python(configure, run_th, state, calls, python, code):
+    configure()
+    state.update(
+        lambda data: data["hosts"].update(
+            {
+                "office.example.org": {
+                    _remote("python3 --version"): {"stdout": python, "code": code}
+                }
+            }
+        )
+    )
+    result = run_th("holder", "provision", "office")
+    assert result.returncode == 1
+    assert "Python 3.11" in result.stderr
+    assert "sudo apt install python3.11" in result.stderr
+    assert _commands(calls) == ["python3 --version"]
+
+
+def test_provision_refuses_another_interface(th_env, configure, run_th, state, calls):
+    env, _ = th_env
+    config = configure()
+    replies = _lima_replies(config, env)
+    hello = interface.session_args(config, "vm", "hello", env=env)[-1]
+    replies[hello] = {"stdout": _hello(interface.INTERFACE_VERSION + 1)}
+    state.update(lambda data: data["hosts"].update(vm=replies))
+    result = run_th("holder", "provision")
+    assert result.returncode == 1
+    assert "does not speak interface" in result.stderr
+    assert _commands(calls)[-2:] == [provision._LIMA_INSTALL, "hello"]
+
+
+def test_equal_versions_skip_copy(th_env, configure, run_th, state, calls):
+    env, _ = th_env
+    config = configure()
+    replies = _lima_replies(config, env)
+    # The update ends with the Tailscale step.
+    updater = "sudo -n /usr/local/sbin/tunnelholder-tailscale-update"
+    replies[_remote("tailscale version")] = {"stdout": "1.2.3\n"}
+    replies[_remote(updater)] = {"stdout": "Tailscale 1.2.3 is current.\n"}
+    state.update(lambda data: data["hosts"].update(vm=replies))
+    result = run_th("holder", "update")
+    assert result.returncode == 0, result.stderr
+    assert "is current" in result.stdout
+    assert _commands(calls) == ["hello", "tailscale version", updater]
+
+
+def test_local_provision_and_status(configure, run_th, calls):
+    configure()
+    provisioned = run_th("holder", "provision", "lab")
+    assert provisioned.returncode == 0, provisioned.stderr
+    status = run_th("holder", "status", "lab")
+    assert status.returncode == 0, status.stderr
+    assert (
+        f"TunnelHolder {__version__}, interface {interface.INTERFACE_VERSION}"
+        in status.stdout
+    )
+    assert calls() == []
+
+
+def test_status_reports_remote_versions(th_env, configure, run_th, state):
+    env, _ = th_env
+    config = configure()
+    hello = interface.session_args(config, "office", "hello", read_only=True, env=env)[
+        -1
+    ]
+    state.update(
+        lambda data: data["hosts"].update(
+            {
+                "office.example.org": {
+                    "true": {},
+                    hello: {"stdout": _hello(version="0.0.1")},
+                }
+            }
+        )
+    )
+    result = run_th("holder", "status", "office")
+    assert result.returncode == 0, result.stderr
+    assert "office: reachable" in result.stdout
+    assert (
+        f"TunnelHolder 0.0.1, interface {interface.INTERFACE_VERSION}" in result.stdout
+    )
+
+
+def test_status_reports_another_interface(th_env, configure, run_th, state):
+    env, _ = th_env
+    config = configure()
+    hello = interface.session_args(config, "office", "hello", read_only=True, env=env)
+    state.update(
+        lambda data: data["hosts"].update(
+            {
+                "office.example.org": {
+                    "true": {},
+                    hello[-1]: {"stdout": _hello(2, version="0.2.0")},
+                }
+            }
+        )
+    )
+    result = run_th("holder", "status", "office")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "office: reachable\n"
+    assert result.stderr.splitlines() == [
+        "Holder 'office' does not speak interface 1. "
+        "It reports TunnelHolder 0.2.0, interface 2.",
+        "th holder provision office",
+    ]

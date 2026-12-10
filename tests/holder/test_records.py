@@ -1,0 +1,354 @@
+import errno
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from tunnelholder import paths
+from tunnelholder.errors import ActionFailed
+from tunnelholder.holder import records
+
+
+@pytest.fixture
+def tunnel(th_env, state):
+    env, home = th_env
+    directory = paths.state_dir(env) / "tunnels"
+    executable = home / "bin" / "openconnect"
+    pid_file = directory / "campus.pid"
+    args = [str(executable), "--interface", "th-campus", "--pid-file", str(pid_file)]
+    pid = int(
+        state.update(lambda data: state.start_process(data, args, start_time=12345))
+    )
+    definition = {"name": "campus", "kind": "anyconnect", "server": "vpn.example.edu"}
+    record = records.make_record(
+        definition,
+        pid=pid,
+        executable=executable,
+        interface="th-campus",
+        pid_file=pid_file,
+        log=directory / "campus.log",
+        user="alice",
+        client="lab",
+        env=env,
+    )
+    return record, paths.proc_root(env) / str(pid)
+
+
+def _cmdline(process, *args):
+    (process / "cmdline").write_bytes(os.fsencode("\0".join(args) + "\0"))
+
+
+def _stat(process, comm, start):
+    text = " ".join([f"{process.name} ({comm}) S", *(["0"] * 18), start])
+    (process / "stat").write_text(text + "\n", encoding="utf-8")
+
+
+def test_match_with_comm_containing_spaces_and_parentheses(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    _stat(process, "one ) two (three)", record["pid_start"])
+    assert records.match(record, env) == records.Match("running")
+
+
+def test_reused_pid_is_gone(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    _stat(process, "openconnect", "67890")
+    assert records.match(record, env) == records.Match("gone")
+
+
+def test_absent_pid_is_gone(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    shutil.rmtree(process)
+    assert records.match(record, env) == records.Match("gone")
+
+
+@pytest.mark.parametrize(("live", "expected"), [(True, "mismatch"), (False, "gone")])
+def test_hidden_process_directory(th_env, tunnel, monkeypatch, live, expected):
+    env, home = th_env
+    record, _ = tunnel
+    if live:
+        pid = 1
+    else:
+        child = subprocess.Popen([sys.executable, "-c", ""])
+        child.wait()
+        pid = child.pid
+
+    def hidden(process):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+
+    monkeypatch.setattr(records, "_open_process", hidden)
+    real = {"HOME": str(home), "XDG_STATE_HOME": env["XDG_STATE_HOME"]}
+    assert records.match({**record, "pid": pid}, real).state == expected
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs")
+def test_replaced_executable_still_runs(th_env, tmp_path):
+    env, home = th_env
+    real = {"HOME": str(home), "XDG_STATE_HOME": env["XDG_STATE_HOME"]}
+    python = Path(os.path.realpath(sys.executable))
+    executable = tmp_path / "openconnect"
+    shutil.copy2(python, executable)
+    pid_file = tmp_path / "th-x.pid"
+    child = subprocess.Popen(
+        [executable, "-c", "import time; time.sleep(60)"]
+        + ["--interface", "th-x", "--pid-file", str(pid_file)],
+        env={"PYTHONHOME": sys.base_prefix},
+    )
+    try:
+        record = records.make_record(
+            {"name": "campus"},
+            pid=child.pid,
+            executable=executable,
+            interface="th-x",
+            pid_file=pid_file,
+            log=tmp_path / "campus.log",
+            user="alice",
+            client="lab",
+            env=real,
+        )
+        assert records.match(record, real).state == "running"
+        shutil.copy2(python, tmp_path / "upgrade")
+        (tmp_path / "upgrade").replace(executable)
+        assert os.readlink(f"/proc/{child.pid}/exe").endswith(" (deleted)")
+        assert records.match(record, real).state == "running"
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_inline_options_match(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    _cmdline(
+        process,
+        record["executable"],
+        "--interface=th-campus",
+        f"--pid-file={record['pid_file']}",
+    )
+    assert records.match(record, env) == records.Match("running")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        [
+            "--interface",
+            "th-campus",
+            "--interface=th-campus",
+            "--pid-file",
+            "{pid_file}",
+        ],
+        ["--interface=other", "--pid-file", "{pid_file}"],
+        ["--interface", "th-campus"],
+        [
+            "--interface",
+            "th-campus",
+            "--pid-file={pid_file}",
+            "--pid-file",
+            "{pid_file}",
+        ],
+    ],
+)
+def test_option_mismatch_names_the_record(th_env, tunnel, options):
+    env, _ = th_env
+    record, process = tunnel
+    path = records.write(record, env)
+    _cmdline(
+        process,
+        record["executable"],
+        *(option.format(pid_file=record["pid_file"]) for option in options),
+    )
+    assert records.match(record, env) == records.Match("mismatch", path)
+
+
+def test_different_executable_is_mismatch(th_env, tunnel):
+    env, home = th_env
+    record, process = tunnel
+    exe = process / "exe"
+    exe.unlink()
+    exe.symlink_to(home / "bin" / "ssh")
+    assert records.match(record, env) == records.Match(
+        "mismatch", paths.state_dir(env) / "tunnels" / "campus.json"
+    )
+
+
+def test_relative_exe_link_matches(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    exe = process / "exe"
+    exe.unlink()
+    exe.symlink_to(os.path.relpath(record["executable"], process))
+    assert records.match(record, env) == records.Match("running")
+
+
+def test_missing_stat_in_existing_process_is_mismatch(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    (process / "stat").unlink()
+    assert records.match(record, env).state == "mismatch"
+
+
+@pytest.mark.parametrize(
+    ("owner", "argv0", "comm", "expected"),
+    [
+        (0, None, "openconnect", "running"),
+        (0, None, "openconnect-other", "mismatch"),
+        (0, "openconnect", "openconnect", "mismatch"),
+        (1000, None, "openconnect", "mismatch"),
+    ],
+)
+def test_permission_fallback(th_env, tunnel, monkeypatch, owner, argv0, comm, expected):
+    env, _ = th_env
+    record, process = tunnel
+    _cmdline(
+        process,
+        argv0 or record["executable"],
+        "--interface",
+        record["interface"],
+        "--pid-file",
+        record["pid_file"],
+    )
+    (process / "comm").write_text(comm + "\n", encoding="utf-8")
+    real_readlink = os.readlink
+    real_fstat = os.fstat
+    process_info = process.stat()
+
+    def readlink(path, *, dir_fd=None):
+        if path == "exe" and dir_fd is not None:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_readlink(path, dir_fd=dir_fd)
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if os.path.samestat(info, process_info):
+            fields = list(info)
+            fields[4] = owner
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "readlink", readlink)
+    monkeypatch.setattr(os, "fstat", fstat)
+    assert records.match(record, env).state == expected
+
+
+def test_round_trip_and_remove(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    assert records.read("campus", env) is None
+    assert not paths.state_dir(env).exists()
+    path = records.write(record, env)
+    assert path == paths.state_dir(env) / "tunnels" / "campus.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert records.read("campus", env) == record
+    assert record["record"] == record["interface_version"] == 1
+    assert record["pid_start"] == "12345"
+    assert datetime.fromisoformat(record["started"]).utcoffset() == timedelta(0)
+    assert record["requested_by"] == {
+        "user": "alice",
+        "client": "lab",
+        "ssh_client": None,
+    }
+    records.write({**record, "pid_start": "67890"}, env)
+    assert records.read("campus", env)["pid_start"] == "67890"
+    records.remove("campus", env)
+    records.remove("campus", env)
+    assert records.read("campus", env) is None
+    assert list(path.parent.iterdir()) == []
+
+
+def test_make_record_uses_first_word_of_ssh_connection(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    built = records.make_record(
+        record["definition"],
+        pid=record["pid"],
+        executable=Path(record["executable"]),
+        interface=record["interface"],
+        pid_file=Path(record["pid_file"]),
+        log=Path(record["log"]),
+        user="alice",
+        client="lab",
+        env={**env, "SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"},
+    )
+    assert built["requested_by"] == {
+        "user": "alice",
+        "client": "lab",
+        "ssh_client": "192.0.2.1",
+    }
+
+
+@pytest.mark.parametrize("subdir", ["", "tunnels"])
+def test_symlinked_directory_refused(th_env, tunnel, subdir):
+    env, home = th_env
+    record, _ = tunnel
+    state = paths.state_dir(env)
+    path = state / subdir
+    paths.private_dir(path.parent)
+    target = paths.private_dir(home / "other")
+    path.symlink_to(target, target_is_directory=True)
+    for action, args in (
+        (records.read, ("campus", env)),
+        (records.write, (record, env)),
+        (records.remove, ("campus", env)),
+        (records.list, (env,)),
+    ):
+        with pytest.raises(ActionFailed, match="is a symlink"):
+            action(*args)
+    assert list(target.iterdir()) == []
+
+
+def test_symlinked_record_refused(th_env, tunnel):
+    env, home = th_env
+    record, _ = tunnel
+    path = records.write(record, env)
+    target = home / "kept.json"
+    path.rename(target)
+    path.symlink_to(target)
+    content = target.read_bytes()
+    for action, args in (
+        (records.read, ("campus", env)),
+        (records.write, (record, env)),
+        (records.remove, ("campus", env)),
+    ):
+        with pytest.raises(ActionFailed, match="symlink"):
+            action(*args)
+    assert records.list(env) == []
+    assert path.is_symlink()
+    assert target.read_bytes() == content
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_list_returns_records_by_name_and_skips_other_files(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    path = records.write(
+        {**record, "name": "store", "definition": {"name": "store"}}, env
+    )
+    records.write(record, env)
+    path.with_name("other.log").write_text("ignored", encoding="utf-8")
+    path.with_name("invalid.json").write_text("{}", encoding="utf-8")
+    path.with_name("malformed.json").write_text("{", encoding="utf-8")
+    assert [item["name"] for item in records.list(env)] == ["campus", "store"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "12a", ""])
+def test_pid_from_file_refuses_invalid_values(th_env, value):
+    _, home = th_env
+    path = home / "campus.pid"
+    path.write_text(value, encoding="ascii")
+    with pytest.raises(ActionFailed, match="Expected a positive PID"):
+        records.pid_from_file(path)
+
+
+def test_pid_from_file_reads_positive_value(th_env):
+    _, home = th_env
+    path = home / "campus.pid"
+    path.write_text("420\n", encoding="ascii")
+    assert records.pid_from_file(path) == 420

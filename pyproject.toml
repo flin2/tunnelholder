@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tunnelholder"
+description = "Manage VPN tunnels, holder VMs, Tailscale, and SSH access."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dynamic = ["version"]
+
+[project.scripts]
+tunnelholder = "tunnelholder.cli:main"
+th = "tunnelholder.cli:main"
+
+[project.optional-dependencies]
+macos = ["pyobjc-framework-WebKit; sys_platform == 'darwin'"]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.hatch.version]
+path = "src/tunnelholder/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/docs",
+    "/examples",
+    "/README.md",
+    "/SECURITY.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["tests/public_boundary.py", "*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers -ra -p pytester"
+markers = [
+    "lima: requires limactl on PATH",
+    "live: requires an explicit --live option for tests using real services",
+]

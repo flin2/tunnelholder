@@ -1,0 +1,288 @@
+"""Read holder, tunnel, shared-connection and key state."""
+
+import shlex
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from ..config.model import Config
+from ..errors import ActionFailed, Problem
+from ..holder import interface, lima
+from ..ssh.keys import key_state
+from ..ssh.masters import master_state
+from ..ssh.render import render
+from ..tunnel import tailscale
+from ..tunnel.commands import VpnObservation, observe_vpns
+
+_REPORT_TIMEOUT = 20
+
+
+@dataclass(frozen=True)
+class HolderState:
+    state: str
+    version: str | None = None
+    interface: int | None = None
+    observed: bool = True
+    problem: Problem | None = None
+    system: dict | None = None
+
+
+def holder_state(config: Config, env: Mapping[str, str], name: str) -> HolderState:
+    """Inspect a holder before sending a report request."""
+    kind = config.holders[name].kind
+    if kind == "lima":
+        try:
+            state = lima.instance_state(name, env)
+        except ActionFailed:
+            return HolderState("unreachable", observed=False)
+        if state != "Running":
+            return HolderState("missing" if state is None else "stopped")
+
+    try:
+        code, reply = interface.run_session(
+            config,
+            name,
+            "hello",
+            read_only=True,
+            batch=True,
+            timeout=_REPORT_TIMEOUT,
+            env=env,
+        )
+    except interface.HolderVersionMismatch as error:
+        return HolderState(
+            "mismatch", error.version, error.interface, problem=error.problems[0]
+        )
+    except ActionFailed as error:
+        observed = kind == "lima" or error.problems[0].code == "timeout"
+        return HolderState("unreachable", observed=observed, problem=error.problems[0])
+    if code == 127:
+        return HolderState(
+            "unreachable",
+            problem=Problem(
+                "holder-missing",
+                f"TunnelHolder is missing on holder {name!r}.",
+                f"th holder provision {name}",
+            ),
+        )
+    if code or reply is None:
+        return HolderState("unreachable")
+    version = reply.get("version")
+    system = reply.get("system")
+    return HolderState(
+        "running",
+        version if isinstance(version, str) else None,
+        reply["interface"],
+        system=system if isinstance(system, dict) else None,
+    )
+
+
+def holder_unreachable(config: Config, name: str) -> Problem:
+    spec = config.holders[name]
+    fix = (
+        f"th holder provision {name}"
+        if spec.kind == "local"
+        else shlex.join(["ssh", "--", spec.ssh or name, "true"])
+    )
+    return Problem("holder-unreachable", f"Cannot ask holder {name!r}.", fix)
+
+
+def holder_problem(config: Config, name: str, state: HolderState) -> Problem | None:
+    """Say why a holder cannot be asked, and what to do, for check and doctor."""
+    if state.state == "running":
+        return None
+    if state.state == "missing":
+        return Problem(
+            "holder-missing",
+            f"Lima holder {name!r} is missing.",
+            f"th holder create {name}",
+        )
+    if state.state == "stopped":
+        return Problem(
+            "holder-stopped",
+            f"Lima holder {name!r} is stopped.",
+            f"th holder start {name}",
+        )
+    if state.problem is not None:
+        if state.problem.code in {"holder-version", "holder-missing"}:
+            return state.problem
+        if state.problem.code == "holder-ssh-alias":
+            return Problem(
+                "holder-unreachable", state.problem.message, "th ssh install"
+            )
+    return holder_unreachable(config, name)
+
+
+def _vpn_fields(observation: VpnObservation | None) -> dict:
+    if observation is None:
+        return {"state": "unknown"}
+    health = observation.health()
+    state = "degraded" if health in {"mismatch", "orphaned interface"} else health
+    # The record outlives its process, so its interface and start time are
+    # reported only while the tunnel is up or degraded.
+    if observation.entry is None or state not in {"up", "degraded"}:
+        return {"state": state}
+    record = observation.entry["record"]
+    return {
+        "state": state,
+        "interface": record["interface"],
+        "since": record["started"],
+    }
+
+
+def _tailnet_path(paths: Mapping[str, str]) -> tuple[str, str | None]:
+    kinds, regions = set(), set()
+    for path in paths.values():
+        if path.startswith("relay (") and path.endswith(")"):
+            kinds.add("relay")
+            regions.add(path[7:-1])
+        elif path in {"direct", "peer relay", "relay"}:
+            kinds.add(path)
+        else:
+            kinds.add("unknown")
+    if len(kinds) != 1:
+        return "unknown", None
+    return kinds.pop(), regions.pop() if len(regions) == 1 else None
+
+
+def _tailnet_fields(report: dict) -> dict:
+    tailnet = report["tailnet"]
+    if tailnet is None:
+        return {"state": "unknown", "path": "unknown"}
+    state = "down"
+    if tailnet["backend_state"] == "Running":
+        state = "up" if all(probe["ok"] for probe in report["probes"]) else "degraded"
+    path, region = _tailnet_path(tailnet["paths"])
+    return {"state": state, "path": path, "region": region}
+
+
+def _tunnel_rows(
+    config: Config, env: Mapping[str, str], holder: str, reachable: bool
+) -> tuple[list[dict], dict[tuple[str, str], dict]]:
+    expected = set(config.tunnels_expected_on(holder))
+    # A tunnel with no routed destinations can still be started on the default
+    # holder. VPN records also identify tunnels running elsewhere.
+    tracked = expected | {
+        name
+        for name in config.tunnels
+        if (config.default_holder is None or config.default_holder == holder)
+        and not any(name in config.tunnels_expected_on(h) for h in config.holders)
+    }
+    vpns = {
+        name: spec for name, spec in config.tunnels.items() if spec.kind != "tailscale"
+    }
+    observations = {}
+    if reachable and vpns:
+        try:
+            _, report = observe_vpns(
+                config, holder, vpns, env, batch=True, timeout=_REPORT_TIMEOUT
+            )
+            observations = report or {}
+        except ActionFailed:
+            pass
+
+    rows, backends = [], {}
+    for name, spec in config.tunnels.items():
+        observation = observations.get(name)
+        if name not in tracked and (observation is None or observation.entry is None):
+            continue
+        tailnet = spec.kind == "tailscale"
+        row = {
+            "name": name,
+            "kind": spec.kind,
+            "holder": holder,
+            "state": "unknown",
+            "expected": name in expected,
+            "interface": None,
+            "since": None,
+            "path": "unknown" if tailnet else None,
+            "region": None,
+        }
+        if tailnet:
+            # The tailnet report describes one daemon. Prefer the configured
+            # destination's tailnet when other tailnet definitions are unused.
+            expected_tailnet = any(
+                config.tunnels[item].kind == "tailscale" for item in expected
+            )
+            if reachable and (name in expected or not expected_tailnet):
+                try:
+                    report = tailscale.observe(
+                        config, name, holder, env, batch=True, timeout=_REPORT_TIMEOUT
+                    )
+                except ActionFailed:
+                    pass
+                else:
+                    row.update(_tailnet_fields(report))
+                    if report["tailnet"] is not None:
+                        backends[name, holder] = report["tailnet"]
+        else:
+            row.update(_vpn_fields(observation))
+        rows.append(row)
+    return rows, backends
+
+
+def collect_status(
+    config: Config, env: Mapping[str, str]
+) -> tuple[dict, dict[tuple[str, str], dict], bool]:
+    """Return the public report, tailnet details for display, and observation status."""
+    data: dict[str, list[dict]] = {
+        "holders": [],
+        "tunnels": [],
+        "routes": [],
+        "keys": [],
+    }
+    observed = False
+    backends = {}
+    for name, holder in config.holders.items():
+        state = holder_state(config, env, name)
+        observed |= state.observed
+        data["holders"].append(
+            {
+                "name": name,
+                "kind": holder.kind,
+                "state": state.state,
+                "version": state.version,
+                "interface": state.interface,
+            }
+        )
+        rows, details = _tunnel_rows(config, env, name, state.state == "running")
+        data["tunnels"].extend(rows)
+        backends.update(details)
+
+    for alias in render(config, env):
+        origin = alias.origin
+        destination = (
+            config.destinations.get(origin.name)
+            if origin.kind == "destination"
+            else None
+        )
+        pid = age = None
+        try:
+            connection = master_state(env, alias.name)
+        except ActionFailed:
+            pass
+        else:
+            observed = True
+            pid, age = connection.pid, connection.age
+        data["routes"].append(
+            {
+                "alias": alias.name,
+                "destination": origin.name if destination is not None else None,
+                "via": origin.route or "direct",
+                "master": destination is not None and destination.master,
+                "connection": "open" if pid is not None else "closed",
+                "pid": pid,
+                "age": age,
+            }
+        )
+
+    for name in config.keys:
+        key = key_state(config, env, name, partial=True)
+        observed |= key.fingerprint is not None or key.agent is not None
+        data["keys"].append(
+            {
+                "name": name,
+                "fingerprint": key.fingerprint,
+                "agent": key.agent,
+                "authorized": key.loaded,
+            }
+        )
+    return data, backends, observed

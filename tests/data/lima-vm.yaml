@@ -1,0 +1,72 @@
+minimumLimaVersion: "2.1.2"
+base:
+  - "template:_images/alpine-3.23"
+vmType: "vz"
+cpus: 1
+memory: "1GiB"
+disk: "4GiB"
+plain: true
+propagateProxyEnv: false
+user:
+  name: "alice"
+mounts: []
+containerd:
+  system: false
+  user: false
+ssh:
+  localPort: 2223
+  overVsock: false
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+networks: []
+provision:
+  - mode: data
+    path: "/etc/nftables.d/tunnelholder.nft"
+    permissions: "644"
+    overwrite: false
+    content: |
+      # Accept management SSH on loopback and Lima's user-mode interface.
+      destroy table inet tunnelholder
+      table inet tunnelholder {
+          chain input {
+              type filter hook input priority filter - 10; policy accept;
+              iifname { "lo", "eth0" } tcp dport 22 accept
+              tcp dport 22 counter drop
+          }
+      }
+  - mode: data
+    path: "/etc/init.d/tunnelholder-firewall"
+    permissions: "755"
+    content: |
+      #!/sbin/openrc-run
+      description="TunnelHolder management SSH firewall"
+
+      depend() {
+          need localmount
+          before networking sshd tailscale
+      }
+
+      start() {
+          ebegin "Loading the TunnelHolder SSH ingress rules"
+          /usr/sbin/nft -f /etc/nftables.d/tunnelholder.nft
+          eend $?
+      }
+
+      stop() {
+          ebegin "Removing the TunnelHolder SSH ingress rules"
+          /usr/sbin/nft destroy table inet tunnelholder
+          eend $?
+      }
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      cloud_config=/etc/cloud/cloud.cfg.d
+      mkdir -p "$cloud_config"
+      printf 'ssh_deletekeys: false\n' > "$cloud_config/99-tunnelholder-hostkeys.cfg"
+      if ! apk info -e ca-certificates curl jq nftables python3 >/dev/null; then
+          apk add --no-cache ca-certificates curl jq nftables python3
+      fi
+      rc-update add tunnelholder-firewall boot
+      rc-service tunnelholder-firewall status >/dev/null 2>&1 ||
+          rc-service tunnelholder-firewall start

@@ -1,0 +1,13 @@
+# An existing Linux holder that the client can already reach by SSH.
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.edu"
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.cluster]
+host = "login.example.edu"
+user = "alice"
+tunnel = "campus"

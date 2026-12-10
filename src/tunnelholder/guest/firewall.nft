@@ -1,0 +1,9 @@
+# Accept management SSH on loopback and Lima's user-mode interface.
+destroy table inet tunnelholder
+table inet tunnelholder {
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        iifname { "lo", "eth0" } tcp dport 22 accept
+        tcp dport 22 counter drop
+    }
+}

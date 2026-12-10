@@ -1,0 +1,10 @@
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = system_default_section
+
+[system_default_section]
+Options = UnsafeLegacyServerConnect

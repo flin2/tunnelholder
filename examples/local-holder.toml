@@ -1,0 +1,13 @@
+# A Linux workstation running TunnelHolder and its own VPN.
+[holder.office]
+kind = "local"
+
+[tunnel.lab]
+kind = "globalprotect"
+server = "gp.example.org"
+user = "alice@example.org"
+
+[destination.cluster]
+host = "login.example.org"
+user = "alice"
+tunnel = "lab"

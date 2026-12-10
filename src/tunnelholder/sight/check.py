@@ -1,0 +1,481 @@
+"""Assert the health of selected routes in dependency order."""
+
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache, partial
+from itertools import chain
+
+from .. import run
+from ..config.model import Config, Destination
+from ..errors import ActionFailed, ConfigError, Problem
+from ..holder import interface
+from ..ssh.check import _effective_options
+from ..ssh.keys import key_state
+from ..ssh.masters import master_state
+from ..ssh.render import RenderedAlias, render
+from .status import holder_problem, holder_state, holder_unreachable
+
+_REPORT_TIMEOUT = 20
+_Env = Mapping[str, str]
+_Assertion = Callable[[], str | Problem]
+
+
+@dataclass(frozen=True)
+class _Route:
+    alias: str
+    holder: str | None
+    destination: Destination
+
+    @property
+    def endpoint(self) -> tuple[str, int]:
+        return self.destination.host, self.destination.port
+
+
+def _select(
+    config: Config, env: _Env, names: Sequence[str]
+) -> tuple[list[RenderedAlias], list[str], list[_Route], list[str]]:
+    rendered = {alias.name: alias for alias in render(config, env)}
+    selected = set(names)
+    unknown = selected.difference(
+        rendered, config.holders, config.destinations, config.tunnels
+    )
+    if unknown:
+        raise ConfigError(
+            [
+                Problem(
+                    "unknown-name",
+                    f"No destination, alias, tunnel or holder named {name!r}.",
+                    "Choose a name from th config show or th ssh show.",
+                )
+                for name in sorted(unknown)
+            ],
+            data={"checks": []},
+        )
+
+    holders = {name for name in config.holders if not selected or name in selected}
+    aliases = set()
+    routes = []
+    for alias in rendered.values():
+        origin = alias.origin
+        if origin.kind != "destination":
+            continue
+        destination = config.destinations[origin.name]
+        holder = origin.route if origin.route in config.holders else None
+        # A destination's name is its direct route's alias, which selects that
+        # route only; without a direct route, the name selects every route.
+        matches = {alias.name, holder, destination.tunnel}
+        if "direct" not in destination.routes:
+            matches.add(origin.name)
+        if selected and selected.isdisjoint(matches):
+            continue
+        routes.append(_Route(alias.name, holder, destination))
+        aliases.add(alias.name)
+        if holder is not None:
+            holders.add(holder)
+
+    # A named tunnel expected on no holder is checked where th tunnel up starts it.
+    unrouted = [
+        name
+        for name in config.tunnels
+        if name in selected
+        and not any(name in config.tunnels_expected_on(h) for h in config.holders)
+    ]
+    if unrouted:
+        if config.default_holder is None:
+            raise ConfigError(
+                [
+                    Problem(
+                        "unknown-name",
+                        f"Tunnel {name!r} is used by no destination through a "
+                        "holder, and no holder is configured to check it on.",
+                        "Add a holder to the configuration.",
+                    )
+                    for name in unrouted
+                ],
+                data={"checks": []},
+            )
+        holders.add(config.default_holder)
+
+    # Generated aliases may also be part of a holder's SSH path.
+    for name in holders:
+        spec = config.holders[name]
+        target = name if spec.kind == "lima" else spec.ssh
+        if target in rendered:
+            aliases.add(target)
+    pending = list(aliases)
+    while pending:
+        jump = dict(rendered[pending.pop()].options).get("ProxyJump")
+        if jump in rendered and jump not in aliases:
+            aliases.add(jump)
+            pending.append(jump)
+
+    return (
+        [alias for name, alias in rendered.items() if name in aliases],
+        [name for name in config.holders if name in holders],
+        routes,
+        unrouted,
+    )
+
+
+class _Checks:
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+        self.problems: list[Problem] = []
+
+    def group(
+        self,
+        name: str,
+        assertions: Iterable[tuple[str, _Assertion]],
+        *,
+        skip: str = "",
+    ) -> None:
+        reason = "An earlier group failed." if self.problems else skip
+        for subject, evaluate in assertions:
+            if reason:
+                result, detail = "skipped", reason
+            else:
+                observation = evaluate()
+                if isinstance(observation, Problem):
+                    self.problems.append(observation)
+                    result, detail = "fail", observation.message
+                else:
+                    result, detail = "ok", observation
+            self.rows.append(
+                {"group": name, "subject": subject, "result": result, "detail": detail}
+            )
+
+
+def _alias(env: _Env, alias: RenderedAlias) -> str | Problem:
+    argv, _ = run.ssh_command(["-G", "--", alias.name], env)
+    effective = _effective_options(argv, env, alias.name)
+    if isinstance(effective, Problem):
+        return Problem("alias-mismatch", effective.message, "th ssh check")
+
+    expected = dict(alias.options)
+    host = expected["HostName"]
+    jump = expected.get("ProxyJump")
+    actual_host = effective.get("hostname", [])
+    actual_jump = effective.get("proxyjump", [])
+    proxy = effective.get("proxycommand", [])
+    if actual_jump == ["none"]:
+        actual_jump = []
+    if (
+        [value.casefold() for value in actual_host] == [host.casefold()]
+        and actual_jump == ([] if jump is None else [jump])
+        and proxy in ([], ["none"])
+    ):
+        return "Host and jump match the rendered alias."
+
+    found_host = ", ".join(actual_host) or "none"
+    found_jump = ", ".join(actual_jump or proxy) or "none"
+    return Problem(
+        "alias-mismatch",
+        f"{alias.name}: expected host {host!r} and jump {jump or 'none'!r}. "
+        f"The effective host is {found_host!r} and jump is {found_jump!r}.",
+        "th ssh check",
+    )
+
+
+def _holder(config: Config, env: _Env, name: str) -> str | Problem:
+    state = holder_state(config, env, name)
+    if problem := holder_problem(config, name, state):
+        return problem
+    return f"Reachable with interface {state.interface}."
+
+
+def _report(
+    config: Config,
+    env: _Env,
+    holder: str,
+    sections: list[str],
+    *,
+    tunnels: Iterable[str] = (),
+    hosts: Iterable[str] = (),
+    probes: Iterable[tuple[str, int]] = (),
+) -> dict | Problem:
+    try:
+        code, reply = interface.run_session(
+            config,
+            holder,
+            "report",
+            payload={
+                "interface": interface.INTERFACE_VERSION,
+                "sections": sections,
+                "tunnels": list(tunnels),
+                "hosts": list(dict.fromkeys(hosts)),
+                "probes": list(dict.fromkeys(probes)),
+            },
+            read_only=True,
+            batch=True,
+            timeout=_REPORT_TIMEOUT,
+            env=env,
+        )
+    except (ActionFailed, OSError):
+        return holder_unreachable(config, holder)
+    if code or reply is None:
+        return holder_unreachable(config, holder)
+    return reply
+
+
+def _tunnel(
+    name: str, holder: str, tailnet: bool, report: dict | Problem
+) -> str | Problem:
+    if isinstance(report, Problem):
+        return report
+    fix = f"th tunnel up {name} --on {holder}"
+    if tailnet:
+        backend = (report["tailnet"] or {}).get("backend_state")
+        if backend == "Running":
+            return "Tailscale is running."
+        return Problem(
+            "tailnet-not-running",
+            f"{name} on {holder}: Tailscale state is {backend or 'unavailable'}.",
+            fix,
+        )
+    entry = _vpn_entry(report, name)
+    if (
+        entry is not None
+        and entry["process"] == "running"
+        and entry["interface_present"]
+    ):
+        return f"Running on {entry['record']['interface']}."
+    return Problem("tunnel-down", f"{name} on {holder} is down.", fix)
+
+
+def _vpn_entry(report: dict, name: str) -> dict | None:
+    return next((entry for entry in report["tunnels"] if entry["name"] == name), None)
+
+
+def _routing(route: _Route, record: dict, report: dict | Problem) -> str | Problem:
+    host = route.destination.host
+    tunnel = route.destination.tunnel
+    fix = f"th tunnel up {tunnel} --on {route.holder} --replace"
+    carried = record["definition"].get("hosts")
+    if not isinstance(carried, list) or not any(
+        isinstance(item, str) and item.casefold() == host.casefold() for item in carried
+    ):
+        return Problem(
+            "tunnel-not-carried",
+            f"{route.alias}: {host} is absent from the running tunnel's host list.",
+            fix,
+        )
+    if isinstance(report, Problem):
+        return report
+    device = record["interface"]
+    actual = report["routes"]["hosts"].get(host, {}).get("dev")
+    if actual != device:
+        return Problem(
+            "route-wrong-interface",
+            f"{route.alias}: {host} routes via {actual or 'no interface'}. "
+            f"Expected {device}.",
+            fix,
+        )
+    return f"{host} routes via {device}."
+
+
+def _default_route(
+    name: str, holder: str, record: dict, report: dict | Problem
+) -> str | Problem:
+    if isinstance(report, Problem):
+        return report
+    device = record["interface"]
+    if device in report["routes"]["default"]:
+        return Problem(
+            "default-route-on-tunnel",
+            f"The default route on {holder} uses {name}'s interface {device}.",
+            f"th tunnel up {name} --on {holder} --replace",
+        )
+    return f"The default route stays off {device}."
+
+
+def _probe(route: _Route, report: dict | Problem) -> str | Problem:
+    if isinstance(report, Problem):
+        return report
+    host, port = route.endpoint
+    if any(
+        (item["host"], item["port"]) == route.endpoint and item["ok"] is True
+        for item in report["probes"]
+    ):
+        return f"{host}:{port} answers."
+    source = f"holder {route.holder}" if route.holder else "the client"
+    return Problem(
+        "probe-failed",
+        f"{route.alias}: {host}:{port} did not answer from {source}.",
+        f"Check that {host} accepts TCP connections on port {port} from {source}.",
+    )
+
+
+def _connection(env: _Env, alias: str) -> str | Problem:
+    try:
+        if master_state(env, alias).pid is not None:
+            return "Shared connection is open."
+    except (ActionFailed, OSError):
+        pass
+    return Problem(
+        "connection-closed",
+        f"{alias}: no open shared connection was found.",
+        f"th master up {alias}",
+    )
+
+
+def _key(config: Config, env: _Env, name: str) -> str | Problem:
+    try:
+        if key_state(config, env, name, partial=True).loaded:
+            return "Authorized in the selected agent."
+    except OSError:
+        pass
+    return Problem("key-locked", f"Key {name!r} is locked.", f"th key unlock {name}")
+
+
+def _login(env: _Env, route: _Route) -> str | Problem:
+    argv, _ = run.ssh_command(
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ConnectTimeout=20",
+            route.alias,
+            "true",
+        ],
+        env,
+    )
+    try:
+        # A server's banner reaches standard error unchanged, in any encoding.
+        reply = run.run(argv, env=env, input=b"", check=False, timeout=25, text=False)
+    except ActionFailed as error:
+        detail = error.problems[0].message
+    except OSError as error:
+        detail = str(error)
+    else:
+        if reply.returncode == 0:
+            return "Batch login succeeded."
+        stderr = reply.stderr.decode("utf-8", errors="replace").strip()
+        detail = stderr or f"SSH exited with code {reply.returncode}."
+
+    key = route.destination.key
+    message = f"{route.alias}: batch login failed. {detail}"
+    if key is not None:
+        message += (
+            f" If {key} is unlocked, check its public key authorization on the server."
+        )
+    return Problem(
+        "login-refused",
+        message,
+        f"th key unlock {key}"
+        if key is not None
+        else "Log in once by hand to see why.",
+    )
+
+
+def inspect(
+    config: Config, env: _Env, names: Sequence[str], *, no_login: bool
+) -> tuple[dict, list[Problem]]:
+    aliases, holders, routes, unrouted = _select(config, env, names)
+    tunnel_routes = {(route.holder, route.destination.tunnel) for route in routes}
+    expected = {
+        holder: [
+            name
+            for name in config.tunnels_expected_on(holder)
+            if (holder, name) in tunnel_routes
+        ]
+        for holder in holders
+    }
+    if unrouted:
+        expected[config.default_holder].extend(unrouted)
+    vpn_routes = [
+        route
+        for route in routes
+        if route.holder is not None
+        and route.destination.tunnel is not None
+        and config.tunnels[route.destination.tunnel].kind != "tailscale"
+    ]
+    keys = dict.fromkeys(
+        route.destination.key for route in routes if route.destination.key is not None
+    )
+
+    @cache
+    def tunnel_report(holder: str) -> dict | Problem:
+        tunnels = expected[holder]
+        sections = []
+        if any(config.tunnels[name].kind != "tailscale" for name in tunnels):
+            sections.append("tunnels")
+        if any(config.tunnels[name].kind == "tailscale" for name in tunnels):
+            sections.append("tailnet")
+        return _report(config, env, holder, sections, tunnels=tunnels)
+
+    @cache
+    def route_report(holder: str) -> dict | Problem:
+        return _report(
+            config,
+            env,
+            holder,
+            ["routes"],
+            hosts=(r.destination.host for r in vpn_routes if r.holder == holder),
+        )
+
+    @cache
+    def probe_report(holder: str | None) -> dict | Problem:
+        endpoints = dict.fromkeys(r.endpoint for r in routes if r.holder == holder)
+        if holder is None:
+            return {"probes": interface.report_probes(list(endpoints), env)}
+        return _report(config, env, holder, ["probes"], probes=endpoints)
+
+    def check_tunnel(name: str, holder: str) -> str | Problem:
+        tailnet = config.tunnels[name].kind == "tailscale"
+        return _tunnel(name, holder, tailnet, tunnel_report(holder))
+
+    def check_route(route: _Route) -> str | Problem:
+        report = tunnel_report(route.holder)
+        entry = _vpn_entry(report, route.destination.tunnel)
+        return _routing(route, entry["record"], route_report(route.holder))
+
+    def check_default(name: str, holder: str) -> str | Problem:
+        entry = _vpn_entry(tunnel_report(holder), name)
+        return _default_route(name, holder, entry["record"], route_report(holder))
+
+    def check_probe(route: _Route) -> str | Problem:
+        return _probe(route, probe_report(route.holder))
+
+    checks = _Checks()
+    checks.group("aliases", ((a.name, partial(_alias, env, a)) for a in aliases))
+    checks.group("holders", ((h, partial(_holder, config, env, h)) for h in holders))
+    checks.group(
+        "tunnels",
+        (
+            (f"{t} on {h}", partial(check_tunnel, t, h))
+            for h, tunnels in expected.items()
+            for t in tunnels
+        ),
+    )
+    checks.group(
+        "routing",
+        chain(
+            ((r.alias, partial(check_route, r)) for r in vpn_routes),
+            (
+                (f"default route for {t} on {h}", partial(check_default, t, h))
+                for h, tunnels in expected.items()
+                for t in tunnels
+                if config.tunnels[t].kind != "tailscale"
+            ),
+        ),
+    )
+    checks.group("probes", ((r.alias, partial(check_probe, r)) for r in routes))
+    # th master up opens a destination's first route only (OP-19).
+    checks.group(
+        "connections",
+        (
+            (r.alias, partial(_connection, env, r.alias))
+            for r in routes
+            if r.destination.master
+            and (r.holder or "direct") == r.destination.routes[0]
+        ),
+    )
+    checks.group("keys", ((k, partial(_key, config, env, k)) for k in keys))
+    checks.group(
+        "logins",
+        ((r.alias, partial(_login, env, r)) for r in routes),
+        skip="Disabled by --no-login." if no_login else "",
+    )
+    return {"checks": checks.rows}, checks.problems

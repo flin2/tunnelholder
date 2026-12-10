@@ -1,0 +1,78 @@
+#!/bin/sh
+# Install the official stable binaries; --install-only defers the service restart.
+set -eu
+
+restart=yes
+if [ "${1:-}" = --install-only ]; then
+    restart=no
+    shift
+fi
+[ "$#" -eq 0 ] || { printf 'Usage: tunnelholder-tailscale-update [--install-only]\n' >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { printf 'Run with sudo.\n' >&2; exit 1; }
+case "$(uname -m)" in
+    aarch64) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    *) printf 'Unsupported architecture\n' >&2; exit 1 ;;
+esac
+
+# A test may redirect writes and the service file check into its own root.
+install_root=${TUNNELHOLDER_TEST_INSTALL_ROOT:-}
+root="$install_root/usr/local/lib/tailscale"
+scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/tunnelholder-tailscale-update.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+fetch() {
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 180 "$1" -o "$2"
+}
+
+fetch 'https://pkgs.tailscale.com/stable/?mode=json' "$scratch/stable.json"
+version=$(jq -er '.TarballsVersion' "$scratch/stable.json")
+archive=$(jq -er --arg arch "$arch" '.Tarballs[$arch]' "$scratch/stable.json")
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+[ "$archive" = "tailscale_${version}_${arch}.tgz" ]
+
+if [ -x "$root/current/tailscale" ] && [ "$("$root/current/tailscale" version | head -n 1)" = "$version" ]; then
+    printf 'Official Tailscale %s is already installed.\n' "$version"
+    exit 0
+fi
+
+url="https://pkgs.tailscale.com/stable/$archive"
+fetch "$url" "$scratch/$archive"
+fetch "$url.sha256" "$scratch/archive.sha256"
+digest=$(awk 'NR == 1 {print $1}' "$scratch/archive.sha256")
+printf '%s\n' "$digest" | grep -Eq '^[0-9a-fA-F]{64}$'
+printf '%s  %s\n' "$digest" "$scratch/$archive" | sha256sum -c -
+stem=${archive%.tgz}
+tar -xzf "$scratch/$archive" -C "$scratch" "$stem/tailscale" "$stem/tailscaled"
+[ "$("$scratch/$stem/tailscale" version | head -n 1)" = "$version" ]
+[ "$("$scratch/$stem/tailscaled" --version | head -n 1)" = "$version" ]
+
+mkdir -p "$root/$version" "$install_root/usr/local/bin" "$install_root/usr/local/sbin"
+install -m 755 "$scratch/$stem/tailscale" "$root/$version/tailscale"
+install -m 755 "$scratch/$stem/tailscaled" "$root/$version/tailscaled"
+printf '%s  %s\n' "$digest" "$archive" > "$root/$version/source.sha256"
+previous=$(readlink "$root/current" || true)
+if [ "$restart" = yes ]; then
+    [ -x "$install_root/etc/init.d/tailscale" ] || { printf 'Install the Tailscale OpenRC service first.\n' >&2; exit 1; }
+    if rc-service tailscale status >/dev/null 2>&1; then
+        rc-service tailscale stop
+    fi
+fi
+
+# Replace the version link atomically so both binaries switch together.
+ln -s "$version" "$scratch/current"
+mv -Tf "$scratch/current" "$root/current"
+ln -sfn "$root/current/tailscale" "$install_root/usr/local/bin/tailscale"
+ln -sfn "$root/current/tailscaled" "$install_root/usr/local/sbin/tailscaled"
+
+if [ "$restart" = yes ] && ! rc-service tailscale start; then
+    if [ -n "$previous" ]; then
+        ln -s "$previous" "$scratch/previous"
+        mv -Tf "$scratch/previous" "$root/current"
+        rc-service tailscale start || true
+        printf 'Service startup failed; restored version %s.\n' "$previous" >&2
+    fi
+    exit 1
+fi
+printf 'Installed official Tailscale %s (%s).\n' "$version" "$arch"

@@ -1,0 +1,58 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # The repository variable TESTS_RUNS_ON moves this job to self-hosted runners. It is a JSON list with one entry per runner, each a list of labels, such as [["self-hosted", "Linux"]]. Set it on a private repository only. When unset, the job uses GitHub's hosted Linux runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(vars.TESTS_RUNS_ON || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      TUNNELHOLDER_TEST_BASE: /tmp
+    steps:
+      # actions/checkout v6.0.3 or later initializes SHA-256 repositories correctly.
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Record the OpenSSH version
+        run: ssh -V
+      - name: Install locked dependencies
+        run: uv sync --locked
+      # The Lima tests skip when limactl is missing.
+      - name: Ensure Lima is installed
+        if: runner.os == 'macOS'
+        env:
+          LIMA_VERSION: 2.3.1
+        run: |
+          set -euo pipefail
+          if command -v limactl >/dev/null; then
+            limactl --version
+            exit 0
+          fi
+
+          ARCH=$(uname -m)
+          archive="lima-${LIMA_VERSION}-Darwin-${ARCH}.tar.gz"
+          release_url="https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}"
+          cd "$RUNNER_TEMP"
+          curl -fsSL "$release_url/$archive" -o "$archive"
+          curl -fsSL "$release_url/SHA256SUMS" -o SHA256SUMS
+          awk -v archive="$archive" '$2 == archive || $2 == "*" archive' SHA256SUMS | shasum -a 256 -c
+          mkdir -p lima
+          tar -xzf "$archive" -C lima
+          printf '%s\n' "$RUNNER_TEMP/lima/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/lima/bin/limactl" --version
+      - name: Run tests and Ruff checks
+        run: uv run pytest -q && uv run ruff check && uv run ruff format --check

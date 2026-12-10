@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+description="TunnelHolder management SSH firewall"
+
+depend() {
+    need localmount
+    before networking sshd tailscale
+}
+
+start() {
+    ebegin "Loading the TunnelHolder SSH ingress rules"
+    /usr/sbin/nft -f /etc/nftables.d/tunnelholder.nft
+    eend $?
+}
+
+stop() {
+    ebegin "Removing the TunnelHolder SSH ingress rules"
+    /usr/sbin/nft destroy table inet tunnelholder
+    eend $?
+}

@@ -1,0 +1,898 @@
+"""Version 1 of the holder protocol and its local and SSH transports."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shlex
+import socket
+import stat
+import sys
+import tempfile
+import time
+import zipimport
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import asdict
+from fcntl import LOCK_EX, flock
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal
+
+from .. import __version__, names, output, paths, run
+from ..config.schema import FIELDS_BY_TABLE, VPN_KINDS, ComputedDefault, Field
+from ..config.validate import _valid_host, _Validation
+from ..errors import ActionFailed, ConfigError, Problem, TunnelHolderError
+from ..ssh.masters import _has_control_path
+from ..ssh.render import _option_value, render, socket_id
+
+if TYPE_CHECKING:
+    from ..cli import Context
+    from ..config import Config, Holder
+
+INTERFACE_VERSION = 1
+_MAX_JSON = 1024 * 1024
+_WAIT = 120
+_ID = re.compile(r"[0-9a-f]{24}")
+_KINDS = (*VPN_KINDS, "tailscale")
+_TUNNEL_FIELDS = (
+    "kind",
+    "server",
+    "user",
+    "interface",
+    "client_version",
+    "entry",
+    "client_os",
+    "legacy_tls",
+    "device",
+    "udp_port",
+)
+_TERMINAL = {"start", "stop"}
+_NO_INPUT = {"hello", "ready"}
+_ID_VERBS = {"start", "ready", "feed"}
+_JSON_VERBS = {"hello", "request", "ready", "report"}
+_VERSIONED = {"hello", "request", "ready"}
+# Fixed POSIX sh text without a newline, quote or backslash, so that the one
+# quoted line reads the same under any login shell, fish and csh included; the
+# login shell execs sh, which execs the agent, so the session's signals reach it.
+_LAUNCHER = (
+    'if [ -x "$HOME/.local/bin/tunnelholder" ]; then'
+    ' p="$HOME/.local/bin/tunnelholder";'
+    " elif [ -x /usr/local/bin/tunnelholder ]; then p=/usr/local/bin/tunnelholder;"
+    ' else p=$(command -v tunnelholder) || exit 127; fi; exec "$p" "$@"'
+)
+
+
+def _invalid(message: str) -> ConfigError:
+    return ConfigError(Problem("invalid-agent-input", message))
+
+
+def _check_name(kind: Literal["tunnel", "holder"], name: object) -> None:
+    if not isinstance(name, str):
+        raise _invalid(f"A {kind} name must be a string.")
+    problems = names.name_problems(kind, name)
+    if problems:
+        raise _invalid(problems[0])
+
+
+def _check_kind(kind: object) -> None:
+    if not isinstance(kind, str) or kind not in _KINDS:
+        raise _invalid(f"A tunnel kind must be one of {', '.join(_KINDS)}.")
+
+
+def _check_id(request_id: object) -> None:
+    if not isinstance(request_id, str) or not _ID.fullmatch(request_id):
+        raise _invalid(
+            "A request ID must be exactly 24 lowercase hexadecimal characters."
+        )
+
+
+def _object_pairs(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _object(raw: bytes) -> dict:
+    if len(raw) > _MAX_JSON:
+        raise _invalid("An agent JSON object may use at most 1 MiB.")
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_pairs)
+    except (ValueError, RecursionError):
+        raise _invalid("Expected one UTF-8 JSON object.") from None
+    if not isinstance(value, dict):
+        raise _invalid("Expected one UTF-8 JSON object.")
+    return value
+
+
+def _message(*fields: str) -> dict:
+    value = _object(sys.stdin.buffer.read(_MAX_JSON + 1))
+    if value.keys() != {"interface", *fields}:
+        raise _invalid("The agent message has missing or unrecognized fields.")
+    if type(value["interface"]) is not int or value["interface"] != INTERFACE_VERSION:
+        raise _invalid("The agent message must use interface version 1.")
+    return value
+
+
+def _reply(value: dict) -> None:
+    output.out(json.dumps(value, allow_nan=False))
+
+
+def _hosts(hosts) -> None:
+    if not isinstance(hosts, list) or any(
+        not isinstance(host, str) or not _valid_host(host) for host in hosts
+    ):
+        raise _invalid("Hosts must be an array of host names or IPv4 addresses.")
+
+
+def _probes(probes) -> None:
+    if not isinstance(probes, list):
+        raise _invalid("Probes must be an array of [host, port] pairs.")
+    for pair in probes:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise _invalid("Probes must be an array of [host, port] pairs.")
+        host, port = pair
+        if not isinstance(host, str) or not _valid_host(host):
+            raise _invalid("A probe host must be a host name or IPv4 address.")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise _invalid("A probe port must be an integer from 1 to 65535.")
+
+
+def _defaulted_tunnel_fields(kind: str) -> Iterator[Field]:
+    for field in _TUNNEL_FIELDS:
+        row = FIELDS_BY_TABLE["tunnel"][field]
+        if row.default is not None and (not row.kinds or kind in row.kinds):
+            yield row
+
+
+def _definition(tunnel) -> None:
+    if not isinstance(tunnel, dict) or tunnel.keys() != {
+        "name",
+        "hosts",
+        "probes",
+        *_TUNNEL_FIELDS,
+    }:
+        raise _invalid("The tunnel definition has missing or unrecognized fields.")
+    name = tunnel["name"]
+    _check_name("tunnel", name)
+    fields = {key: tunnel[key] for key in _TUNNEL_FIELDS if tunnel[key] is not None}
+    validation = _Validation(Path("agent request"))
+    validation.read_fields("tunnel", ("tunnel", name), fields)
+    validation.finish("")
+    for row in _defaulted_tunnel_fields(tunnel["kind"]):
+        if tunnel[row.field] is None:
+            raise _invalid(f"The tunnel definition requires a value for {row.field!r}.")
+    _hosts(tunnel["hosts"])
+    _probes(tunnel["probes"])
+    if tunnel["device"] is not None and "{" in tunnel["device"]:
+        raise _invalid("The tunnel device must have its placeholders replaced.")
+    if tunnel["kind"] in VPN_KINDS and not tunnel["hosts"]:
+        raise _invalid(f"VPN tunnel {name!r} routes no hosts.")
+
+
+@contextmanager
+def _requests(env: Mapping[str, str]) -> Iterator[Path]:
+    directory = paths.private_dir(
+        paths.private_dir(paths.runtime_dir(env)) / "requests"
+    )
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Lock the directory across reads and replacement of request files.
+            flock(fd, LOCK_EX)
+            yield directory
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise ActionFailed(
+            Problem("request-storage", f"Cannot access holder requests: {error}.")
+        ) from error
+
+
+def _write(path: Path, saved: dict) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(json.dumps(saved, allow_nan=False).encode("utf-8"))
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _read(path: Path) -> dict:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ActionFailed(
+            Problem(
+                "request-storage", f"Holder request {path.stem} is not a regular file."
+            )
+        )
+    try:
+        saved = json.loads(path.read_bytes())
+        if (
+            isinstance(saved, dict)
+            and isinstance(saved.get("body"), dict)
+            and type(saved.get("expires")) in (int, float)
+            and "progress" in saved
+            and saved["progress"] in (None, "started", "sudo-passed", "ended")
+        ):
+            return saved
+    except (ValueError, RecursionError):
+        pass
+    raise ActionFailed(
+        Problem("request-storage", f"Holder request {path.stem} is malformed.")
+    )
+
+
+def _expired(saved: dict, now: float) -> bool:
+    return saved["progress"] is None and now >= saved["expires"]
+
+
+def _current(path: Path) -> dict:
+    try:
+        saved = _read(path)
+    except FileNotFoundError:
+        raise ActionFailed(
+            Problem("unknown-request", f"Unknown holder request {path.stem}.")
+        ) from None
+    if _expired(saved, time.time()):
+        raise ActionFailed(
+            Problem("expired-request", f"Holder request {path.stem} expired.")
+        )
+    return saved
+
+
+def load_request(request_id: str, env: Mapping[str, str] = os.environ) -> dict:
+    """Return the original request body for a known, unexpired ID."""
+    _check_id(request_id)
+    with _requests(env) as directory:
+        return _current(directory / f"{request_id}.json")["body"]
+
+
+def mark_request(
+    request_id: str, progress: str, env: Mapping[str, str] = os.environ
+) -> None:
+    """Record one transition; claiming a request as started succeeds only once."""
+    _check_id(request_id)
+    previous = {
+        "started": (None,),
+        "sudo-passed": ("started",),
+        "ended": ("started", "sudo-passed"),
+    }
+    if progress not in previous:
+        raise ValueError(f"Unknown request progress {progress!r}")
+    with _requests(env) as directory:
+        path = directory / f"{request_id}.json"
+        saved = _current(path)
+        if saved["progress"] not in previous[progress]:
+            raise ActionFailed(
+                Problem(
+                    "request-progress",
+                    f"Cannot mark holder request {request_id} {progress}.",
+                )
+            )
+        saved["progress"] = progress
+        _write(path, saved)
+
+
+def remove_request(request_id: str, env: Mapping[str, str] = os.environ) -> None:
+    """Remove the runtime file once the start session has finished with it."""
+    _check_id(request_id)
+    with _requests(env) as directory:
+        (directory / f"{request_id}.json").unlink(missing_ok=True)
+
+
+def preflight(body: dict, env: Mapping[str, str]) -> tuple[bool, list[Problem]]:
+    """Return whether the tunnel is running and any problems before start."""
+    from ..tunnel import openconnect
+
+    return openconnect.preflight(body, env)
+
+
+def _os_release(env: Mapping[str, str]) -> tuple[str | None, list[str]]:
+    """Return ID and the ID_LIKE words of the first os-release file found."""
+    for path in paths.os_release_files(env):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        values = {}
+        for line in text.splitlines():
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            if len(words) == 1 and "=" in words[0]:
+                key, _, value = words[0].partition("=")
+                values[key] = value
+        return values.get("ID") or None, values.get("ID_LIKE", "").split()
+    return None, []
+
+
+def hello(ctx: Context) -> None:
+    os_id, id_like = _os_release(ctx.env)
+    _reply(
+        {
+            "interface": INTERFACE_VERSION,
+            "version": __version__,
+            "python": platform.python_version(),
+            "system": {"platform": platform.system(), "id": os_id, "id_like": id_like},
+        }
+    )
+
+
+def request(ctx: Context) -> None:
+    reply = {
+        "interface": INTERFACE_VERSION,
+        "request": None,
+        "running": False,
+        "problems": [],
+    }
+    try:
+        body = _message("client", "replace", "tunnel")
+        if not isinstance(body["client"], str) or not re.fullmatch(
+            r"[a-z0-9-]+", body["client"]
+        ):
+            raise _invalid("The client must be a normalized short host name.")
+        if type(body["replace"]) is not bool:
+            raise _invalid("Replace must be a boolean.")
+        _definition(body["tunnel"])
+        limit = paths.wait_limit(_WAIT, ctx.env)
+        with _requests(ctx.env) as directory:
+            now = time.time()
+            for path in directory.glob("*.json"):
+                if _ID.fullmatch(path.stem) and _expired(_read(path), now):
+                    path.unlink()
+        reply["running"], problems = preflight(body, ctx.env)
+        if problems:
+            raise ActionFailed(problems)
+        with _requests(ctx.env) as directory:
+            request_id = os.urandom(12).hex()
+            while os.path.lexists(path := directory / f"{request_id}.json"):
+                request_id = os.urandom(12).hex()
+            _write(
+                path, {"body": body, "progress": None, "expires": time.time() + limit}
+            )
+        reply["request"] = request_id
+    except TunnelHolderError as failure:
+        reply["problems"] = [asdict(problem) for problem in failure.problems]
+        _reply(reply)
+        raise
+    _reply(reply)
+
+
+def start(ctx: Context) -> None:
+    from ..tunnel import handoff, tailscale
+
+    request_id = ctx.args.id
+    definition = load_request(request_id, ctx.env)["tunnel"]
+    if definition["kind"] == "tailscale":
+        tailscale.holder_start(request_id, definition, ctx.env)
+    else:
+        handoff.holder_start(request_id, ctx.env)
+
+
+def feed(ctx: Context) -> None:
+    from ..tunnel.handoff import holder_feed
+
+    holder_feed(ctx.args.id, ctx.env)
+
+
+def ready(ctx: Context) -> None:
+    request_id = ctx.args.id
+    try:
+        _check_id(request_id)
+        limit = paths.wait_limit(_WAIT, ctx.env)
+        deadline = time.monotonic() + limit
+        while True:
+            with _requests(ctx.env) as directory:
+                progress = _current(directory / f"{request_id}.json")["progress"]
+            if progress == "sudo-passed":
+                break
+            if progress == "ended":
+                raise ActionFailed(
+                    Problem(
+                        "request-ended", "The start session ended before readiness."
+                    )
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ActionFailed(
+                    Problem(
+                        "ready-timeout",
+                        f"The start session was not ready within {limit:g} s.",
+                    )
+                )
+            time.sleep(min(0.05, remaining))
+    except TunnelHolderError as failure:
+        _reply(
+            {
+                "interface": INTERFACE_VERSION,
+                "ready": False,
+                "problems": [asdict(problem) for problem in failure.problems],
+            }
+        )
+        raise
+    _reply({"interface": INTERFACE_VERSION, "ready": True})
+
+
+def stop(ctx: Context) -> None:
+    from ..tunnel import openconnect, tailscale
+
+    _check_name("tunnel", ctx.args.name)
+    _check_kind(ctx.args.kind)
+    if ctx.args.kind == "tailscale":
+        tailscale.holder_stop(ctx.env)
+    else:
+        openconnect.stop(ctx.args.name, ctx.env)
+
+
+def report_tunnels(tunnels: list[str] | None, env: Mapping[str, str]) -> list:
+    from ..tunnel import openconnect
+
+    return openconnect.report_tunnels(tunnels, env)
+
+
+def report_routes(hosts: list[str], env: Mapping[str, str]) -> dict:
+    from ..tunnel import openconnect
+
+    return openconnect.report_routes(hosts, env)
+
+
+def report_probes(probes: list[list], env: Mapping[str, str]) -> list:
+    from ..tunnel import openconnect
+
+    return openconnect.report_probes(probes, env)
+
+
+def report_tailnet(hosts: list[str], env: Mapping[str, str]) -> dict | None:
+    from ..tunnel import tailscale
+
+    return tailscale.report_tailnet(hosts, env)
+
+
+def program_version(name: str, executable: str, env: Mapping[str, str]) -> str | None:
+    """Query one executable with input closed and keep only its version number."""
+    flag = {"dig": "-v", "ip": "-V", "ssh": "-V", "tailscale": "version"}.get(
+        name, "--version"
+    )
+    try:
+        result = run.run(
+            [executable, flag],
+            timeout=2,
+            input=b"",
+            env={**env, "LC_ALL": "C"},
+            check=False,
+            text=False,
+        )
+    except (ActionFailed, OSError):
+        return None
+    if result.returncode:
+        return None
+    reply = (result.stdout + b"\n" + result.stderr).decode(errors="replace")
+    for line in reply.splitlines():
+        # OpenConnect can print the version of its TLS library as well.
+        if name == "openconnect" and not line.lower().startswith("openconnect "):
+            continue
+        if name == "ssh" and not line.startswith("OpenSSH_"):
+            continue
+        match = re.search(r"(?<![a-zA-Z0-9.])v?(\d+(?:\.\d+)+(?:p\d+)?)", line)
+        if match:
+            return match[1]
+    return None
+
+
+def report_programs(env: Mapping[str, str]) -> list:
+    directories = {
+        "openconnect": ("/usr/sbin", "/usr/local/sbin", "/usr/bin"),
+        "vpn-slice": ("/usr/local/bin", paths._home(env) / ".local/bin"),
+    }
+    programs = []
+    for name in (
+        "python3",
+        "openconnect",
+        "vpn-slice",
+        "dig",
+        "ip",
+        "sudo",
+        "nft",
+        "tailscale",
+    ):
+        path = run.find_program(name, before_path=directories.get(name, ()), env=env)
+        # Finding sudo is sufficient. The report never invokes it.
+        version = program_version(name, path, env) if path and name != "sudo" else None
+        programs.append({"name": name, "path": path, "version": version})
+    return programs
+
+
+def report(ctx: Context) -> None:
+    try:
+        body = _message("sections", "tunnels", "hosts", "probes")
+        providers = {
+            "tunnels": (report_tunnels, (body["tunnels"],)),
+            "routes": (report_routes, (body["hosts"],)),
+            "probes": (report_probes, (body["probes"],)),
+            "tailnet": (report_tailnet, (body["hosts"],)),
+            "programs": (report_programs, ()),
+        }
+        sections = body["sections"]
+        if not isinstance(sections, list) or any(
+            not isinstance(section, str) or section not in providers
+            for section in sections
+        ):
+            raise _invalid("Sections must be an array of recognized section names.")
+        if body["tunnels"] is not None:
+            if not isinstance(body["tunnels"], list):
+                raise _invalid("Tunnels must be an array of tunnel names or null.")
+            for name in body["tunnels"]:
+                _check_name("tunnel", name)
+        _hosts(body["hosts"])
+        _probes(body["probes"])
+        reply = {}
+        for section in dict.fromkeys(sections):
+            provider, args = providers[section]
+            reply[section] = provider(*args, ctx.env)
+    except TunnelHolderError:
+        _reply({})
+        raise
+    _reply(reply)
+
+
+def _client_name() -> str:
+    return re.sub(r"[^a-z0-9-]", "-", socket.gethostname().partition(".")[0].lower())
+
+
+def _holder(config: Config, name: str) -> Holder:
+    _check_name("holder", name)
+    try:
+        return config.holders[name]
+    except KeyError:
+        raise _invalid(f"No holder named {name!r} is configured.") from None
+
+
+def build_definition(config: Config, tunnel_name: str, holder_name: str) -> dict:
+    """Build the tunnel member of a request for one holder."""
+    _holder(config, holder_name)
+    _check_name("tunnel", tunnel_name)
+    try:
+        tunnel = config.tunnels[tunnel_name]
+    except KeyError:
+        raise _invalid(f"No tunnel named {tunnel_name!r} is configured.") from None
+    probes = list(
+        dict.fromkeys(
+            (dest.host, dest.port)
+            for dest in config.destinations.values()
+            if dest.tunnel == tunnel_name and holder_name in dest.routes
+        )
+    )
+    hosts = list(
+        dict.fromkeys([*(host for host, _ in probes), *(tunnel.extra_hosts or ())])
+    )
+    if tunnel.kind in VPN_KINDS and not hosts:
+        raise _invalid(
+            f"VPN tunnel {tunnel_name!r} routes no hosts through {holder_name!r}."
+        )
+    fields = {key: getattr(tunnel, key) for key in _TUNNEL_FIELDS}
+    for row in _defaulted_tunnel_fields(tunnel.kind):
+        if fields[row.field] is None:
+            fields[row.field] = (
+                names.interface_name(tunnel_name)
+                if row.default is ComputedDefault.INTERFACE
+                else row.default
+            )
+    if (device := fields["device"]) is not None:
+        fields["device"] = device.format(client=_client_name(), holder=holder_name)
+    return {
+        "name": tunnel_name,
+        **fields,
+        "hosts": hosts,
+        "probes": [list(p) for p in probes],
+    }
+
+
+def request_payload(
+    config: Config, tunnel_name: str, holder_name: str, *, replace: bool
+) -> dict:
+    """Build the whole request message."""
+    return {
+        "interface": INTERFACE_VERSION,
+        "client": _client_name(),
+        "replace": replace,
+        "tunnel": build_definition(config, tunnel_name, holder_name),
+    }
+
+
+def _local_command() -> list[str]:
+    """Run this copy: its archive when imported from a zipapp, else the module."""
+    loader = __spec__.loader
+    if isinstance(loader, zipimport.zipimporter):
+        return [sys.executable, os.path.abspath(loader.archive)]
+    return [sys.executable, "-m", "tunnelholder"]
+
+
+def _effective(settings: str, keyword: str) -> str | None:
+    """Return the value that ssh -G printed for one keyword."""
+    for line in settings.splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and fields[0] == keyword:
+            return fields[1].strip()
+    return None
+
+
+def ssh_options(
+    config: Config,
+    holder_name: str,
+    *,
+    read_only: bool = False,
+    batch: bool = False,
+    env: Mapping[str, str] = os.environ,
+) -> tuple[str, list[str]]:
+    """Return the remote holder's target and shared SSH options.
+
+    A Lima holder's alias must reach the endpoint its generated stanza names.
+    """
+    holder = _holder(config, holder_name)
+    target = holder_name if holder.kind == "lima" else holder.ssh
+    assert target is not None
+    query, _ = run.ssh_command(["-G", "--", target], env)
+    settings = run.run(query, timeout=5, env=env).stdout
+    if holder.kind == "lima":
+        # A stanza of the user's own that matches the alias first, or a missing
+        # generated one, would send the holder's commands to another machine.
+        written = dict(
+            next(
+                alias.options
+                for alias in render(config, env)
+                if alias.origin.kind == "lima" and alias.name == target
+            )
+        )
+        pinned = paths.ssh_known_hosts_path(target, env).absolute()
+        expected = {
+            "hostname": written["HostName"],
+            "port": written["Port"],
+            "userknownhostsfile": str(pinned),
+        }
+        found = {keyword: _effective(settings, keyword) for keyword in expected}
+        if found != expected:
+            differences = "; ".join(
+                f"{keyword} {found[keyword]!r}, expected {value!r}"
+                for keyword, value in expected.items()
+                if found[keyword] != value
+            )
+            raise ActionFailed(
+                Problem(
+                    "holder-ssh-alias",
+                    f"SSH alias {target!r} does not reach Lima holder "
+                    f"{holder_name!r}: {differences}.",
+                    "Run th ssh install, then th ssh check.",
+                )
+            )
+    # Command-line values come first, so they override the user's configuration.
+    options = ["-o", "RemoteCommand=none"]
+    if read_only:
+        options.extend(["-o", "ControlMaster=no"])
+    elif _effective(settings, "controlmaster") == "false":
+        options.extend(["-o", "ControlMaster=auto"])
+    if not _has_control_path(settings):
+        generated = next(
+            (
+                alias.socket_path
+                for alias in render(config, env)
+                if alias.name.casefold() == target.casefold()
+            ),
+            None,
+        )
+        directory = paths.ssh_control_dir(env).absolute()
+        control = (
+            generated if generated is not None else directory / socket_id([target])
+        )
+        if not read_only:
+            paths.private_dir(directory)
+        value = _option_value("ControlPath", str(control))
+        options.extend(["-o", f"ControlPath={value}"])
+    if not read_only and _effective(settings, "controlpersist") == "no":
+        options.extend(["-o", "ControlPersist=60"])
+    if batch:
+        options.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+    return target, options
+
+
+def session_args(
+    config: Config,
+    holder_name: str,
+    verb: str,
+    argument: str | None = None,
+    *,
+    kind: str | None = None,
+    tailnet_start_timeout: int | None = None,
+    read_only: bool = False,
+    batch: bool = False,
+    env: Mapping[str, str] = os.environ,
+) -> list[str]:
+    """Build a holder command, including a terminal flag for start and stop."""
+    if verb == "stop":
+        _check_name("tunnel", argument)
+        _check_kind(kind)
+    elif kind is not None:
+        raise _invalid("Only stop takes a tunnel kind.")
+    elif verb in _ID_VERBS:
+        _check_id(argument)
+    elif verb not in _JSON_VERBS or argument is not None:
+        raise _invalid("Invalid holder command or argument.")
+    holder = _holder(config, holder_name)
+    launcher = _LAUNCHER
+    if tailnet_start_timeout is not None:
+        from ..tunnel.tailscale import START_TIMEOUT_ENV
+
+        if (
+            verb != "start"
+            or holder.kind != "lima"
+            or type(tailnet_start_timeout) is not int
+            or tailnet_start_timeout <= 0
+        ):
+            raise _invalid("A tailnet start timeout applies only to a Lima start.")
+        launcher = f"export {START_TIMEOUT_ENV}={tailnet_start_timeout}; {launcher}"
+    command = ["agent", verb]
+    if argument is not None:
+        command.append(argument)
+    if kind is not None:
+        command.append(kind)
+    if holder.kind == "local":
+        return [*_local_command(), *command]
+
+    target, shared = ssh_options(
+        config, holder_name, read_only=read_only, batch=batch, env=env
+    )
+    options = ["-t" if verb in _TERMINAL else "-T"]
+    if verb in _NO_INPUT:
+        options.append("-n")
+    remote = shlex.join(["exec", "/bin/sh", "-c", launcher, "tunnelholder", *command])
+    argv, _ = run.ssh_command([*options, *shared, "--", target, remote], env)
+    return argv
+
+
+def run_session(
+    config: Config,
+    holder_name: str,
+    verb: str,
+    argument: str | None = None,
+    *,
+    kind: str | None = None,
+    tailnet_start_timeout: int | None = None,
+    payload: dict | str | None = None,
+    read_only: bool = False,
+    batch: bool = False,
+    timeout: float = 180,
+    env: Mapping[str, str] = os.environ,
+) -> tuple[int, dict | None]:
+    """Run one session and return its status and JSON reply, when present."""
+    argv = session_args(
+        config,
+        holder_name,
+        verb,
+        argument,
+        kind=kind,
+        tailnet_start_timeout=tailnet_start_timeout,
+        read_only=read_only,
+        batch=batch,
+        env=env,
+    )
+    data = (
+        json.dumps(payload, allow_nan=False) if isinstance(payload, dict) else payload
+    )
+    if data is None and verb in _NO_INPUT:
+        data = ""  # A local child reads end of file, as ssh -n gives a remote one.
+    capture = verb not in _TERMINAL and verb != "feed"
+    result = run.run(
+        argv,
+        timeout=timeout,
+        input=None if data is None else data.encode("utf-8"),
+        env=env,
+        capture=capture,
+        check=False,
+        text=False,
+    )
+    if (
+        not capture
+        or result.returncode == 127
+        or (result.returncode and not result.stdout)
+    ):
+        return result.returncode, None
+    try:
+        reply = _object(result.stdout)
+    except ConfigError:
+        raise ActionFailed(
+            Problem(
+                "holder-reply",
+                f"Holder {holder_name!r} returned invalid JSON for {verb}.",
+            )
+        ) from None
+    _check_reply(holder_name, verb, result.returncode, reply, payload)
+    return result.returncode, reply
+
+
+class HolderVersionMismatch(ActionFailed):
+    """An incompatible reply, with the versions reported by the holder."""
+
+    def __init__(
+        self, problem: Problem, version: str | None, interface: int | None
+    ) -> None:
+        super().__init__(problem)
+        self.version = version
+        self.interface = interface
+
+
+def _check_reply(
+    holder_name: str, verb: str, status: int, reply: dict, payload: dict | str | None
+) -> None:
+    """Refuse another interface version and replies lacking what callers act on."""
+    if verb in _VERSIONED:
+        version = reply.get("interface")
+        if type(version) is not int or version != INTERFACE_VERSION:
+            observed = []
+            package = reply.get("version")
+            if isinstance(package, str):
+                observed.append(f"TunnelHolder {package}")
+            if type(version) is int:
+                observed.append(f"interface {version}")
+            reported = f" It reports {', '.join(observed)}." if observed else ""
+            raise HolderVersionMismatch(
+                Problem(
+                    "holder-version",
+                    f"Holder {holder_name!r} does not speak interface 1.{reported}",
+                    f"th holder provision {holder_name}",
+                ),
+                package if isinstance(package, str) else None,
+                version if type(version) is int else None,
+            )
+    if verb == "request" and status == 0:
+        request_id = reply.get("request")
+        valid = isinstance(request_id, str) and _ID.fullmatch(request_id) is not None
+    elif verb == "ready":
+        valid = reply.get("ready") is (status == 0)
+    elif verb == "report" and status == 0:
+        valid = reply.keys() == set(payload["sections"])
+    else:
+        valid = True
+    if not valid:
+        raise ActionFailed(
+            Problem(
+                "holder-reply",
+                f"Holder {holder_name!r} returned an invalid reply for {verb}.",
+            )
+        )
+
+
+def check_hello(
+    config: Config,
+    holder_name: str,
+    *,
+    read_only: bool = False,
+    env: Mapping[str, str] = os.environ,
+) -> dict:
+    """Run hello in the foreground before making other holder calls."""
+    status, reply = run_session(
+        config, holder_name, "hello", read_only=read_only, env=env
+    )
+    fix = f"th holder provision {holder_name}"
+    if status == 127:
+        raise ActionFailed(
+            Problem(
+                "holder-missing",
+                f"TunnelHolder is missing on holder {holder_name!r}.",
+                fix,
+            )
+        )
+    if status != 0 or reply is None:
+        raise ActionFailed(
+            Problem(
+                "holder-unreachable",
+                f"Cannot ask holder {holder_name!r} (exit {status}).",
+            )
+        )
+    return reply
