@@ -189,15 +189,23 @@ def _heading_ids(path: Path) -> set[str]:
 
 
 @pytest.mark.parametrize("path", PAGES, ids=lambda path: str(path.relative_to(ROOT)))
-def test_relative_links(path):
+def test_document_links(path):
     markdown = FENCE.sub("", path.read_text(encoding="utf-8"))
+    repository_blob = "https://github.com/flin2/tunnelholder/blob/main/"
     for match in LINK.finditer(markdown):
         target = next(group for group in match.groups() if group is not None)
         parts = urlsplit(target)
-        if parts.scheme or parts.netloc:
+        if target.startswith(repository_blob):
+            repo_path = unquote(parts.path.split("/blob/main/", 1)[1])
+            linked = ROOT / repo_path
+            assert linked.resolve().is_relative_to(ROOT) and linked.is_file(), (
+                f"{path}: broken link to {target!r}"
+            )
+        elif parts.scheme or parts.netloc:
             continue
-        linked = path.parent / unquote(parts.path) if parts.path else path
-        assert linked.exists(), f"{path}: broken link to {target!r}"
+        else:
+            linked = path.parent / unquote(parts.path) if parts.path else path
+            assert linked.exists(), f"{path}: broken link to {target!r}"
         if parts.fragment and linked.suffix == ".md":
             assert unquote(parts.fragment) in _heading_ids(linked), (
                 f"{path}: missing heading for {target!r}"

@@ -85,10 +85,10 @@ Once your configuration file exists, `th doctor` checks the client's dependencie
 
 ### Mac client
 
-Install [uv](../README.md#install-on-your-client) first. On the Mac, use the `macos` extra to install the WebKit bindings for TunnelHolder's native sign-in window. Add `--force` if you are replacing a plain install.
+Install [uv](../README.md#install-on-your-client) first. On the Mac, use the `macos` extra to install the WebKit bindings for TunnelHolder's native sign-in window. Add `--force` to the install command if you are replacing a plain install. `th --version` prints the installed version.
 
 ```sh
-uv tool install 'tunnelholder[macos] @ https://github.com/flin2/tunnelholder/archive/refs/tags/v0.1.0.tar.gz'
+uv tool install 'tunnelholder[macos]'
 th --version
 ```
 

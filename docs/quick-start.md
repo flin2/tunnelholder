@@ -102,14 +102,16 @@ A guest restart ends the VPN session, so [sign in and connect again](#sign-in-an
 
 ## Upgrade or remove
 
-To upgrade on your client, repeat the install command with the new release tag in the URL and add `--force`. Use this command for the current tag.
+If you installed from PyPI with uv, upgrade on your client and check the installed version. uv keeps the extras you installed, including `macos`.
 
 ```sh
-uv tool install --force https://github.com/flin2/tunnelholder/archive/refs/tags/v0.1.0.tar.gz
+uv tool upgrade tunnelholder
 th --version
 ```
 
-Keep the `macos` extra in the requirement if you use it. If you installed with pipx, repeat its install command with the new URL and `--force`.
+If you installed from PyPI with pipx, run `pipx upgrade tunnelholder` on your client, then check `th --version`.
+
+If you installed 0.1.0 from the GitHub archive with uv, switch to PyPI on your client with `uv tool install --force tunnelholder` or use `uv tool install --force 'tunnelholder[macos]'` if you installed the extra.
 
 To remove a managed Lima holder, run `th holder delete vm` on the Mac while TunnelHolder is still installed. Read the confirmation prompt before deleting the guest and its pinned host key. Then run `th ssh remove` on your client. If it prints an `Include` line to remove by hand, remove that line from your SSH configuration. Finally, run `uv tool uninstall tunnelholder` or `pipx uninstall tunnelholder`, using the installer you chose.
 

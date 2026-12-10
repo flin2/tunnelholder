@@ -4,12 +4,30 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tunnelholder"
-description = "Manage VPN tunnels, holder VMs, Tailscale, and SSH access."
+description = "Command-line tool to reach servers behind Cisco AnyConnect, Palo Alto GlobalProtect or Tailscale over SSH from a Mac or Linux workstation, with the VPNs running on a Linux holder."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
+keywords = ["vpn", "ssh", "openconnect", "anyconnect", "globalprotect", "tailscale", "lima"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Networking",
+]
 dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/flin2/tunnelholder"
+Documentation = "https://github.com/flin2/tunnelholder/blob/main/docs/quick-start.md"
+Source = "https://github.com/flin2/tunnelholder"
+Issues = "https://github.com/flin2/tunnelholder/issues"
+Changelog = "https://github.com/flin2/tunnelholder/blob/main/CHANGELOG.md"
 
 [project.scripts]
 tunnelholder = "tunnelholder.cli:main"
