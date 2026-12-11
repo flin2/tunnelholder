@@ -6,10 +6,13 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -35,6 +38,7 @@ class State:
                     "processes": {},
                     "next_pid": 1000,
                     "interfaces": {},
+                    "namespaces": {},
                     "routes": {},
                     "instances": {},
                     "services": {},
@@ -103,33 +107,43 @@ class State:
             for pid in pids:
                 if pid not in data["processes"]:
                     missing = True
+                elif signal == "INT" and data["processes"][pid].pop(
+                    "ignore_first_int", False
+                ):
+                    continue
                 elif signal != "0":
-                    process = data["processes"][pid]
-                    shutil.rmtree(self.home / "proc" / pid)
-                    del data["processes"][pid]
-                    device = _option(process["args"], "--interface", "-i")
-                    if device:
-                        data["interfaces"].pop(device, None)
-                        routes = data["routes"]
-                        for target, route in list(routes.items()):
-                            remaining = [
-                                line
-                                for line in route.splitlines()
-                                if f" dev {device} " not in f" {line} "
-                            ]
-                            if remaining:
-                                routes[target] = "\n".join(remaining)
-                            else:
-                                del routes[target]
-                    if path := _option(process["args"], "--pid-file"):
-                        pid_file = Path(path).resolve()
-                        home = self.home.resolve()
-                        if pid_file.is_relative_to(home) and pid_file.is_file():
-                            if pid_file.read_text(encoding="ascii").strip() == pid:
-                                pid_file.unlink()
+                    helper = data["processes"][pid].get("helper")
+                    namespace = data["namespaces"].pop(helper or pid, None)
+                    linked = (helper or namespace["openconnect"]) if namespace else None
+                    self._end_process(data, pid)
+                    if linked is not None and linked in data["processes"]:
+                        self._end_process(data, linked)
             return int(missing)
 
         return self.update(mutate)
+
+    def _end_process(self, data, pid):
+        process = data["processes"].pop(pid)
+        shutil.rmtree(self.home / "proc" / pid)
+        device = _option(process["args"], "--interface", "-i")
+        if device:
+            data["interfaces"].pop(device, None)
+            routes = data["routes"]
+            for target, route in list(routes.items()):
+                remaining = [
+                    line
+                    for line in route.splitlines()
+                    if f" dev {device} " not in f" {line} "
+                ]
+                if remaining:
+                    routes[target] = "\n".join(remaining)
+                else:
+                    del routes[target]
+        if path := _option(process["args"], "--pid-file"):
+            pid_file = Path(path).resolve()
+            if pid_file.is_relative_to(self.home.resolve()) and pid_file.is_file():
+                if pid_file.read_text(encoding="ascii").strip() == pid:
+                    pid_file.unlink()
 
 
 def _reply(reply):
@@ -269,7 +283,11 @@ def _loopback(home, command):
         "XDG_STATE_HOME": str(home / ".local/state"),
         "TUNNELHOLDER_TEST": "1",
     }
-    for variable in ("TUNNELHOLDER_TEST_WAIT", "TUNNELHOLDER_TEST_START"):
+    for variable in (
+        "TUNNELHOLDER_TEST_WAIT",
+        "TUNNELHOLDER_TEST_START",
+        "TUNNELHOLDER_TEST_NETNS",
+    ):
         if value := os.environ.get(variable):
             env[variable] = value
     # Cancellation of the loopback session goes directly to the agent command.
@@ -319,7 +337,10 @@ def _sudo(state, args):
             ).returncode
         except FileNotFoundError:
             return 127
-    pids = command[1:]
+    return _kill(state, command[1:])
+
+
+def _kill(state, pids):
     signal = "TERM"
     if len(pids) >= 2 and pids[0] == "-s":
         signal, *pids = pids[1:]
@@ -364,8 +385,9 @@ def _openconnect(state, args):
         "script": _option(args, "--script"),
         "default_route": bool(reply.get("default_route")),
     }
+    namespace_mode = "--script-tun" in args
     background = "--background" in args
-    if not background and setup["script"]:
+    if not namespace_mode and not background and setup["script"]:
         code = _run_script(setup)
         if code:
             return code
@@ -377,12 +399,14 @@ def _openconnect(state, args):
         )
         process = data["processes"][pid]
         process["pgrp"] = os.getpgrp()
-        if background:
+        if reply.get("ignore_first_int"):
+            process["ignore_first_int"] = True
+        if background and not namespace_mode:
             # As OpenConnect 9 does: the parent writes the PID file and exits
             # before its child creates the device and runs the script. Here the
             # child's work waits for the holder's next few `ip` calls.
             process["setup"] = {**setup, "after": reply.get("setup_after", 2)}
-        else:
+        elif not namespace_mode:
             data["interfaces"][device] = "UP"
             _add_default_route(data, setup)
         if pid_file:
@@ -392,9 +416,138 @@ def _openconnect(state, args):
             fd = os.open(pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, other << 6)
             with os.fdopen(fd, "w", encoding="ascii") as stream:
                 stream.write(f"{pid}\n")
+        if namespace_mode:
+            _play_helper(state, data, pid, setup["script"], reply)
 
     state.update(mutate)
     return _reply(reply)
+
+
+def _play_helper(state, data, pid, script, reply):
+    words = shlex.split(script or "")
+    if not words or words.pop(0) != "exec":
+        return
+    for index in reversed(range(len(words))):
+        if words[index] == "--ready":
+            words = words[: index + 2]
+            break
+    state.record("agent namespace", words)
+    if reply.get("helper") == "none" or "agent" not in words:
+        return
+    args = words[words.index("agent") + 1 :]
+    if len(args) < 3 or args[0] != "namespace":
+        return
+    device = _option(args, "--device")
+    ready = Path(_option(args, "--ready") or "")
+    if not device or not ready.is_absolute():
+        return
+    if not ready.parent.resolve().is_relative_to(state.home.resolve()):
+        return
+    addresses = args[
+        2 : next(
+            (index for index in range(2, len(args)) if args[index].startswith("--")),
+            len(args),
+        )
+    ]
+    helper = state.start_process(data, words)
+    start = str(data["processes"][helper]["start_time"])
+    try:
+        ready.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=ready.parent, encoding="ascii", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            try:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump({"pid": int(helper), "pid_start": start}, stream)
+                stream.close()
+                temporary.replace(ready)
+            finally:
+                temporary.unlink(missing_ok=True)
+    except OSError:
+        state._end_process(data, helper)
+        return
+    data["processes"][pid]["helper"] = helper
+    data["namespaces"][helper] = {
+        "openconnect": pid,
+        "device": device,
+        "routes": reply.get(
+            "routes", {address: {"dev": device, "host": True} for address in addresses}
+        ),
+        "default": reply.get("default", []),
+    }
+
+
+def _fake_start_time(home, pid):
+    try:
+        stat = (home / "proc" / pid / "stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, UnicodeError):
+        return None
+
+
+def _netns_probe(address, port):
+    if not address.startswith("127."):
+        return False
+    try:
+        socket.inet_pton(socket.AF_INET, address)
+        with socket.create_connection((address, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _netns(state, args):
+    data = state.load()
+    if args == ["capability"]:
+        print(
+            json.dumps(
+                data["replies"].get(
+                    "netns capability",
+                    {"available": True, "reason": None, "detail": None},
+                )
+            )
+        )
+        return 0
+    if len(args) < 3 or args[0] not in {"join", "inspect"}:
+        return 2
+    command, pid, pid_start, *rest = args
+    if not pid.isascii() or not pid.isdecimal():
+        return 2
+    namespace = data["namespaces"].get(pid)
+    exists = namespace is not None and _fake_start_time(state.home, pid) == pid_start
+    if command == "join":
+        return 2 if rest else int(not exists)
+    if not exists:
+        print("null")
+        return 0
+    if not rest:
+        return 2
+    device, *options = rest
+    fields, unknown = getopt.getopt(options, "", ["address=", "probe="])
+    if unknown:
+        return 2
+    routes, probes = {}, []
+    for flag, value in fields:
+        if flag == "--address":
+            routes[value] = namespace["routes"].get(value, {"dev": None, "host": False})
+        else:
+            address, _, port = value.partition(":")
+            port = int(port)
+            probes.append(
+                {"address": address, "port": port, "ok": _netns_probe(address, port)}
+            )
+    print(
+        json.dumps(
+            {
+                "device": device == namespace["device"],
+                "routes": routes,
+                "default": namespace["default"],
+                "probes": probes,
+            }
+        )
+    )
+    return 0
 
 
 def _run_script(setup, **streams):
@@ -859,6 +1012,8 @@ _HANDLERS = {
     "ssh": _ssh,
     "sudo": _sudo,
     "openconnect": _openconnect,
+    "netns": _netns,
+    "kill": _kill,
     "vpn-slice": _vpn_slice,
     "dig": _dig,
     "ip": _ip,

@@ -4,6 +4,7 @@ import ipaddress
 import os
 import pwd
 import re
+import sys
 from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
@@ -558,6 +559,15 @@ def validate(raw: dict, path: Path, env: Mapping[str, str], source: str) -> Conf
         default_holder,
     )
     validation.lima_ports(holders)
+    if not sys.platform.startswith("linux"):
+        for name, holder in holders.items():
+            if holder.get("kind") == "local" and holder.get("vpn_mode") == "namespace":
+                validation.add(
+                    ("holder", name, "vpn_mode"),
+                    schema.INVALID_VALUE,
+                    'must be "system" on a client that is not Linux',
+                    'Set vpn_mode = "system", or use an ssh holder for namespace mode.',
+                )
     validation.aliases(destinations, holders)
     validation.tailnets(destinations, holders, tunnels)
     validation.socket_path(env)

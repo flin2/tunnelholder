@@ -11,6 +11,7 @@ import pytest
 
 from tunnelholder import __version__, paths
 from tunnelholder.config import load_config
+from tunnelholder.errors import ActionFailed
 from tunnelholder.holder import interface, provision
 from tunnelholder.ssh.render import render_text
 
@@ -115,6 +116,18 @@ def _loopback_install(loopback_holder):
     return home
 
 
+def _write_python(path, output):
+    path.write_text(
+        '#!/bin/sh\nif [ "$1" = --version ]; then\n'
+        f"    printf '%s' {shlex.quote(output)}\n"
+        "else\n"
+        f'    exec {shlex.quote(sys.executable)} "$@"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
 def _run_script(home, script, data):
     """Run an install script as the holder's login shell would, in its test home."""
     env = {
@@ -125,6 +138,20 @@ def _run_script(home, script, data):
     }
     command = ["/bin/sh", "-c", script]
     return subprocess.run(command, env=env, input=data, capture_output=True)
+
+
+def _scripted_python_probe(home, state, chosen, prefix=""):
+    # Omit .local/bin from PATH for the probe. The install and hello run in loopback.
+    probe = _run_script(home, prefix + provision._PYTHON_PROBE, b"")
+    assert probe.returncode == 0, probe.stderr
+    # macOS requires a binary interpreter when executing the installed archive.
+    chosen.unlink()
+    chosen.symlink_to(sys.executable)
+    state.update(
+        lambda data: data["hosts"]["office.example.org"].update(
+            {_remote(provision._PYTHON_PROBE): {"stdout": probe.stdout.decode("ascii")}}
+        )
+    )
 
 
 def _moved(script, target, path):
@@ -152,6 +179,25 @@ def test_archive_is_reproducible_and_runs_in_an_isolated_python(th_env):
         assert hello["version"] == __version__
         assert hello["interface"] == interface.INTERFACE_VERSION
     assert not first.exists()
+
+
+def test_archive_varies_only_by_first_line(th_env):
+    env, _ = th_env
+    first_line = b"#!/p/python3.12\n"
+    with (
+        provision.build_archive(env) as default,
+        provision.build_archive(env, first_line=first_line) as custom,
+    ):
+        assert default.read_bytes().startswith(b"#!/usr/bin/env python3\n")
+        assert custom.read_bytes().startswith(first_line)
+        assert (
+            custom.read_bytes().partition(b"\n")[2]
+            == default.read_bytes().partition(b"\n")[2]
+        )
+        assert (
+            subprocess.check_output([sys.executable, custom, "--version"], env=env)
+            == f"tunnelholder {__version__}\n".encode()
+        )
 
 
 @pytest.mark.parametrize("route", ["vm", "office"])
@@ -217,17 +263,24 @@ def test_lima_alias_reaching_another_machine(
     assert "th-vm" not in state.load()["instances"]
 
 
-@pytest.mark.parametrize("verb", ["provision", "update"])
+@pytest.mark.parametrize(
+    ("verb", "old_hello"),
+    [
+        pytest.param("provision", _hello(), id="provision"),
+        pytest.param("update", _hello(version="0.0.1"), id="old-package"),
+        pytest.param("update", _hello(1), id="old-interface"),
+    ],
+)
 def test_ssh_copy_and_update_in_loopback(
-    th_env, configure, loopback_holder, calls, run_th, verb
+    th_env, configure, loopback_holder, calls, run_th, verb, old_hello
 ):
     env, _ = th_env
     config = configure("office")
     home = _loopback_install(loopback_holder)
+    _write_python(home / "bin/python3", "Python 3.12.0\n")
+    _write_python(home / "bin/python3.14", "Python 3.14.0\n")
     destination = home / ".local/bin/tunnelholder"
-    destination.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' '{_hello(version='0.0.1').strip()}'\n"
-    )
+    destination.write_text(f"#!/bin/sh\nprintf '%s\\n' '{old_hello.strip()}'\n")
     target, options = interface.ssh_options(config, "office", env=env)
     _, read_only = interface.ssh_options(config, "office", read_only=True, env=env)
 
@@ -237,9 +290,9 @@ def test_ssh_copy_and_update_in_loopback(
     assert list(destination.parent.iterdir()) == [destination]
     with provision.build_archive(env) as archive:
         assert destination.read_bytes() == archive.read_bytes()
-    expected = [provision._SSH_INSTALL, "hello"]
-    expected.insert(0, "python3 --version")
+    expected = [provision._PYTHON_PROBE, provision._SSH_INSTALL, "hello"]
     if verb == "update":
+        assert f"office: Updated to TunnelHolder {__version__}." in result.stdout
         expected.insert(0, "hello")
         # The update ends with the Tailscale step, in a read-only session.
         expected.append("tailscale version")
@@ -256,6 +309,77 @@ def test_ssh_copy_and_update_in_loopback(
     assert not any(
         call["program"] in {"nft", "rc-update", "rc-service", "apk"} for call in calls()
     )
+
+
+@pytest.mark.parametrize(
+    ("candidates", "chosen"),
+    [
+        pytest.param(
+            {".local/bin/python3.12": "3.12.0"},
+            ".local/bin/python3.12",
+            id="home-minor",
+        ),
+        pytest.param(
+            {"bin/python3.13": "3.13.0", "bin/python3.12": "3.12.0"},
+            "bin/python3.13",
+            id="newer-path-minor",
+        ),
+        pytest.param(
+            {".local/bin/python3": "3.12.0"}, ".local/bin/python3", id="home-python3"
+        ),
+    ],
+)
+def test_ssh_provision_uses_alternate_python(
+    configure, loopback_holder, run_th, state, candidates, chosen
+):
+    configure("office")
+    home = _loopback_install(loopback_holder)
+    _write_python(home / "bin/python3", "Python 3.9.0\n")
+    for path, version in candidates.items():
+        _write_python(home / path, f"Python {version}\n")
+
+    _scripted_python_probe(home, state, home / chosen)
+
+    result = run_th("holder", "provision", "office")
+    assert result.returncode == 0, result.stderr
+    assert f"office: TunnelHolder {__version__} ready." in result.stdout
+    archive = home / ".local/bin/tunnelholder"
+    with archive.open("rb") as stream:
+        assert stream.readline() == f"#!{home / chosen}\n".encode()
+
+
+def test_env_python_at_an_unusual_path(loopback_holder):
+    home = _loopback_install(loopback_holder)
+    directory = home / "bin@office"
+    directory.mkdir()
+    (directory / "python3").symlink_to(sys.executable)
+    probe = _run_script(
+        home, f"PATH={shlex.quote(str(directory))}\n" + provision._PYTHON_PROBE, b""
+    )
+    assert provision._python_first_line(probe, "office") == b"#!/usr/bin/env python3\n"
+
+
+def test_ssh_probe_skips_unsafe_paths_and_multiline_versions(
+    configure, loopback_holder, run_th, state
+):
+    configure("office")
+    home = _loopback_install(loopback_holder)
+    _write_python(home / "bin/python3", "Python 3.9.0\n")
+    _write_python(home / "bin/python3.11", "Python 3.11.0\n")
+    _write_python(home / "bin/python3.12", "Python 3.12.0\n\n")
+    extra_path = [home / "a space", home / "line\nbreak"]
+    for name, directory in zip(("python3.14", "python3.13"), extra_path, strict=True):
+        directory.mkdir()
+        _write_python(directory / name, "Python 3.14.0\n")
+    extra = shlex.quote(":".join(map(str, extra_path)))
+    _scripted_python_probe(
+        home, state, home / "bin/python3.11", prefix=f"PATH={extra}:$PATH\n"
+    )
+
+    result = run_th("holder", "provision", "office")
+    assert result.returncode == 0, result.stderr
+    with (home / ".local/bin/tunnelholder").open("rb") as stream:
+        assert stream.readline() == f"#!{home / 'bin/python3.11'}\n".encode()
 
 
 def test_ssh_validation_failure_preserves_install(configure, loopback_holder, run_th):
@@ -421,23 +545,30 @@ def test_tailscale_enable_installs_only_when_absent(
     assert [limit for _, limit in sent[:-1]] == [180, 180]
 
 
-@pytest.mark.parametrize(("python", "code"), [("Python 3.10.12\n", 0), ("", 127)])
-def test_ssh_requires_python(configure, run_th, state, calls, python, code):
-    configure()
+@pytest.mark.parametrize("python", ["env\0/usr/bin/python3\0Python 3.10.12\n\0", ""])
+def test_ssh_requires_python(th_env, configure, state, calls, python):
+    env, _ = th_env
+    config = configure()
     state.update(
         lambda data: data["hosts"].update(
             {
                 "office.example.org": {
-                    _remote("python3 --version"): {"stdout": python, "code": code}
+                    _remote(provision._PYTHON_PROBE): {"stdout": python}
                 }
             }
         )
     )
-    result = run_th("holder", "provision", "office")
-    assert result.returncode == 1
-    assert "Python 3.11" in result.stderr
-    assert "sudo apt install python3.11" in result.stderr
-    assert _commands(calls) == ["python3 --version"]
+    with pytest.raises(ActionFailed) as raised:
+        provision.provision_holder(config, "office", env)
+    [problem] = raised.value.problems
+    assert problem.code == "holder-python"
+    assert "Python 3.11" in problem.message
+    assert "sudo apt install python3.11" in problem.fix
+    assert problem.fix.endswith(
+        "Or install one under the home directory, for example with uv python install "
+        "3.12, which puts python3.12 in ~/.local/bin."
+    )
+    assert _commands(calls) == [provision._PYTHON_PROBE]
 
 
 def test_provision_refuses_another_interface(th_env, configure, run_th, state, calls):
@@ -514,7 +645,7 @@ def test_status_reports_another_interface(th_env, configure, run_th, state):
             {
                 "office.example.org": {
                     "true": {},
-                    hello[-1]: {"stdout": _hello(2, version="0.2.0")},
+                    hello[-1]: {"stdout": _hello(1, version="0.1.1")},
                 }
             }
         )
@@ -523,7 +654,7 @@ def test_status_reports_another_interface(th_env, configure, run_th, state):
     assert result.returncode == 0, result.stderr
     assert result.stdout == "office: reachable\n"
     assert result.stderr.splitlines() == [
-        "Holder 'office' does not speak interface 1. "
-        "It reports TunnelHolder 0.2.0, interface 2.",
+        "Holder 'office' does not speak interface 2. "
+        "It reports TunnelHolder 0.1.1, interface 1.",
         "th holder provision office",
     ]

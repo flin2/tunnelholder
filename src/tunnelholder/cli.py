@@ -368,6 +368,35 @@ COMMANDS = (
         loads_config=False,
         hidden=True,
     ),
+    Command(
+        "agent",
+        "namespace",
+        "run a namespace-mode VPN helper",
+        "tunnelholder.tunnel.netns:agent_namespace",
+        "rootless/namespace",
+        positionals=(_TUNNEL, Positional("address", "IPv4 address to route", "*")),
+        options=(
+            Option("--device", "tun device name", "DEVICE"),
+            Option("--ready", "absolute path of the ready file", "FILE"),
+        ),
+        loads_config=False,
+        hidden=True,
+    ),
+    Command(
+        "agent",
+        "relay",
+        "carry an SSH connection through a namespace-mode VPN",
+        "tunnelholder.tunnel.relay:agent_relay",
+        "rootless/relay",
+        positionals=(
+            Positional("tunnel", "tunnel name"),
+            Positional("host", "host carried by the tunnel"),
+            Positional("port", "destination port"),
+        ),
+        options=(Option("--holder", "holder name for diagnostics", "HOLDER"),),
+        loads_config=False,
+        hidden=True,
+    ),
 )
 
 

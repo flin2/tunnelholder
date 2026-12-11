@@ -7,6 +7,7 @@ import re
 import shlex
 from contextlib import contextmanager
 from importlib.resources import files
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from zipfile import ZipFile, ZipInfo
 from .. import __version__, paths, run
 from ..config.schema import VPN_KINDS
 from ..errors import ActionFailed, Problem
-from .interface import check_hello, ssh_options
+from .interface import HolderVersionMismatch, check_hello, ssh_options
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -33,6 +34,31 @@ _UPDATER = "/usr/local/sbin/tunnelholder-tailscale-update"
 
 _MAIN = "from tunnelholder.cli import main\nraise SystemExit(main())\n"
 _INTERPRETER = b"#!/usr/bin/env python3\n"
+
+# A dot preserves trailing newlines inside each captured field.
+# Each record contains source, path and version output, all NUL-terminated.
+_PYTHON_PROBE = " ".join(
+    (
+        r'newline=$(printf "\n."); newline=${newline%.};',
+        "probe() {",
+        '[ -f "$2" ] && [ -x "$2" ] || return 0;',
+        'version=$("$2" --version 2>&1 && printf .) || return 0;',
+        r'printf "%s\000%s\000%s\000" "$1" "$2" "${version%.}";',
+        "};",
+        "probe_path() {",
+        'path=$(command -v "$2" && printf .) || return 0;',
+        'path=${path%"$newline".};',
+        'case "$path" in /*) ;; *) path=$PWD/$path ;; esac;',
+        'probe "$1" "$path";',
+        "};",
+        "probe_path env python3;",
+        "for name in python3.14 python3.13 python3.12 python3.11; do",
+        'probe_path path "$name";',
+        'probe path "$HOME/.local/bin/$name";',
+        "done;",
+        'probe path "$HOME/.local/bin/python3"',
+    )
+)
 
 # An empty or partial upload must not replace a working copy.
 _CHECK_VERSION = (
@@ -130,7 +156,9 @@ def _add_resources(archive: ZipFile, directory: Traversable, prefix: str) -> Non
 
 
 @contextmanager
-def build_archive(env: Mapping[str, str] = os.environ) -> Iterator[Path]:
+def build_archive(
+    env: Mapping[str, str] = os.environ, *, first_line: bytes = _INTERPRETER
+) -> Iterator[Path]:
     """Build an executable zipapp with stable ordering and metadata."""
     base = env.get("TMPDIR")
     if paths.test_enabled(env):
@@ -138,12 +166,14 @@ def build_archive(env: Mapping[str, str] = os.environ) -> Iterator[Path]:
         base = paths._inside_home(Path(base) if base else home, home)
     with TemporaryDirectory(dir=base) as directory:
         archive = Path(directory) / "tunnelholder"
-        with archive.open("wb") as stream:
-            stream.write(_INTERPRETER)
-            # ZipInfo's default timestamp is fixed. Store entries without compression.
-            with ZipFile(stream, "w") as package:
+        with BytesIO() as contents, archive.open("wb") as stream:
+            # Write ZIP offsets relative to the ZIP data so only the shebang varies.
+            with ZipFile(contents, "w") as package:
+                # ZipInfo defaults to a fixed timestamp and uncompressed entries.
                 package.writestr(ZipInfo("__main__.py"), _MAIN)
                 _add_resources(package, files("tunnelholder"), "tunnelholder")
+            stream.write(first_line)
+            stream.write(contents.getvalue())
         archive.chmod(0o700)
         yield archive
 
@@ -172,19 +202,32 @@ def _require_success(result: CompletedProcess, name: str, action: str) -> None:
         )
 
 
-def _require_python(result: CompletedProcess, name: str) -> None:
+def _python_first_line(result: CompletedProcess, name: str) -> bytes:
     if result.returncode == 255:
         _require_success(result, name, "check Python")
-    version = re.fullmatch(rb"Python (\d+)\.(\d+)(?:\.\S+)?", result.stdout.strip())
-    if result.returncode or not version or (int(version[1]), int(version[2])) < (3, 11):
-        raise ActionFailed(
-            Problem(
-                "holder-python",
-                f"Holder {name!r} requires Python 3.11 or newer as python3.",
-                "On Debian 12, run sudo apt install python3.11. "
-                "Make Python 3.11 or newer available as python3 on the holder.",
+    fields = result.stdout.split(b"\0")
+    if result.returncode == 0 and fields[-1] == b"" and len(fields) % 3 == 1:
+        for offset in range(0, len(fields) - 1, 3):
+            source, path, output = fields[offset : offset + 3]
+            version = re.fullmatch(
+                rb"Python (\d{1,9})\.(\d{1,9})(?:\.[!-~]+)?\n?", output
             )
+            if not version or (int(version[1]), int(version[2])) < (3, 11):
+                continue
+            if source == b"env":
+                return _INTERPRETER
+            if source == b"path" and re.fullmatch(rb"/[A-Za-z0-9._/+-]{0,126}", path):
+                return b"#!" + path + b"\n"
+    raise ActionFailed(
+        Problem(
+            "holder-python",
+            f"Holder {name!r} requires Python 3.11 or newer as python3.",
+            "On Debian 12, run sudo apt install python3.11. "
+            "Make Python 3.11 or newer available as python3 on the holder. "
+            "Or install one under the home directory, for example with "
+            "uv python install 3.12, which puts python3.12 in ~/.local/bin.",
         )
+    )
 
 
 def _install_tailscale(
@@ -218,10 +261,13 @@ def provision_holder(config: Config, name: str, env: Mapping[str, str]) -> None:
     holder = config.holders[name]
     if holder.kind != "local":
         target, options = ssh_options(config, name, env=env)
+        first_line = _INTERPRETER
         if holder.kind == "ssh":
-            _require_python(_remote(target, options, "python3 --version", env), name)
+            first_line = _python_first_line(
+                _remote(target, options, _PYTHON_PROBE, env), name
+            )
         try:
-            with build_archive(env) as archive:
+            with build_archive(env, first_line=first_line) as archive:
                 data = archive.read_bytes()
         except OSError as error:
             raise ActionFailed(
@@ -258,8 +304,14 @@ def provision_holder(config: Config, name: str, env: Mapping[str, str]) -> None:
 
 
 def update_holder(config: Config, name: str, env: Mapping[str, str]) -> bool:
-    """Provision a holder with a different package version."""
-    reply = check_hello(config, name, env=env)
+    """Provision a holder with a different package or interface version."""
+    try:
+        reply = check_hello(config, name, env=env)
+    except HolderVersionMismatch as error:
+        if error.interface is None:
+            raise
+        provision_holder(config, name, env)
+        return True
     version = reply.get("version")
     if not isinstance(version, str) or not version:
         raise ActionFailed(

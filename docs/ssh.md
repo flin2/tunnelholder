@@ -1,6 +1,6 @@
 # SSH aliases, keys and shared connections
 
-TunnelHolder generates `cluster` for a direct route and `cluster-vm` or `cluster-office` for a route through its named holder. `ProxyJump` forwards the stream and the client authenticates to the destination. A Lima management alias such as `vm` uses Lima's guest identity and a dedicated pinned host-key file under `~/.ssh/tunnelholder/`.
+TunnelHolder generates `cluster` for a direct route and `cluster-vm` or `cluster-office` for a route through its named holder. `ProxyJump` forwards the stream through an SSH or Lima holder in the usual case. A VPN alias through a namespace-mode holder uses `ProxyCommand` to run the tunnel's SSH relay. The client authenticates to the destination in both cases. A Lima management alias such as `vm` uses Lima's guest identity and a dedicated pinned host-key file under `~/.ssh/tunnelholder/`.
 
 ## Install and check
 
@@ -15,6 +15,24 @@ The installer writes `~/.ssh/config.d/tunnelholder.conf` and puts `Include ~/.ss
 If `~/.ssh/config` is a symlink, install writes the generated file and prints the line to add at the top of the linked file by hand. `th ssh remove` removes the generated file and include from a regular config. With a symlink it tells you which line to remove yourself. Backups and holder host keys stay in `~/.ssh/tunnelholder/`.
 
 After installation, run `th ssh check` from the client to verify the aliases. The check compares the intended settings with what `ssh -G` resolves. It catches a conflicting stanza, changed generated file or unexpected identity on a keyed alias. `IdentityFile` entries accumulate across matching stanzas, so a `Host *` identity can cause a keyed alias to fail. Limit that stanza to hosts that actually use it. The install and check commands validate SSH configuration. Use `th check` for reachability.
+
+## Use aliases without installing them
+
+If a tool that manages your SSH configuration already owns the same `Host` names, skip `th ssh install`. `th ssh check` flags those stanzas as duplicates. In system mode, use `routes = ["direct"]` and list the destination host in the tunnel's `extra_hosts`. The VPN routes are available to connections made from the holder, including those initiated by an existing SSH alias that jumps through it.
+
+In namespace mode, SSH needs the generated relay alias. From the client, render the aliases to a separate file. Choose a new path or one you intend to overwrite. The file contains the `Host` and `ProxyCommand` lines for the relay alias.
+
+```sh
+th ssh show > "$HOME/.ssh/tunnelholder-relay.conf"
+```
+
+After provisioning the holder and [starting the VPN in namespace mode](tunnels.md#start-check-and-stop-in-namespace-mode), use the file for the destination connection from the client. Adding `-S none -o ControlMaster=no` makes a fresh connection.
+
+```sh
+ssh -F "$HOME/.ssh/tunnelholder-relay.conf" -S none -o ControlMaster=no cluster-office
+```
+
+With `-F`, the destination connection reads the named file and any files it includes. Settings from your usual SSH configuration, such as `IdentityAgent`, apply only if provided to this connection. If the tool that manages your SSH configuration preserves an `Include` line, you can add `Include ~/.ssh/tunnelholder-relay.conf` there and remove any duplicate `Host` stanzas first, then connect with `ssh cluster-office`. [OpenSSH options](https://man.openbsd.org/ssh.1)
 
 ## Create and install a key
 

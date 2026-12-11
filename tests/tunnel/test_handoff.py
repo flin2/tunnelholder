@@ -430,7 +430,7 @@ def test_no_replace_stops_before_login(setup, th_env, calls, monkeypatch, capfd)
 
     def running_reply(config, holder, verb, *args, **kwargs):
         if verb == "request":
-            return 0, {"interface": 1, "running": True, "request": "a" * 24}
+            return 0, {"interface": 2, "running": True, "request": "a" * 24}
         return run_session(config, holder, verb, *args, **kwargs)
 
     monkeypatch.setattr(interface, "run_session", running_reply)
@@ -583,11 +583,11 @@ def test_ready_of_another_version_advises_provision(setup, th_env, calls, monkey
     env, _ = th_env
     parse = interface._object
 
-    def newer_ready(raw):
+    def older_ready(raw):
         reply = parse(raw)
-        return {**reply, "interface": 2} if "ready" in reply else reply
+        return {**reply, "interface": 1} if "ready" in reply else reply
 
-    monkeypatch.setattr(interface, "_object", newer_ready)
+    monkeypatch.setattr(interface, "_object", older_ready)
     with pytest.raises(ActionFailed) as failure:
         _invoke(setup, env)
     assert failure.value.exit_code == 1

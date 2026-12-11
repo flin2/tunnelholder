@@ -1,5 +1,6 @@
 import json
 import shlex
+import sys
 
 import pytest
 
@@ -52,7 +53,7 @@ def _os_release(home, text):
     path.write_text(text, encoding="utf-8")
 
 
-def _doctor(run_th, expected_exit):
+def _doctor(run_th, expected_exit, *, namespace=None):
     result = run_th("doctor", "--json")
     assert result.returncode == expected_exit, (result.stdout, result.stderr)
     assert result.stderr == ""
@@ -62,7 +63,10 @@ def _doctor(run_th, expected_exit):
     assert reply["ok"] is (expected_exit == 0)
     assert set(reply["data"]) == {"places"}
     for place in reply["data"]["places"]:
-        assert set(place) == {"where", "system", "programs"}
+        keys = {"where", "system", "programs"}
+        if place["where"] == namespace:
+            keys.add("namespace")
+        assert set(place) == keys
         for program in place["programs"]:
             assert set(program) == {
                 "name",
@@ -153,6 +157,38 @@ def test_client_minimum(
     assert [problem["code"] for problem in reply["problems"]] == ["program-outdated"]
 
 
+@pytest.mark.parametrize(
+    "mode,version,outdated",
+    [
+        ("namespace", "8.10", True),
+        ("namespace", "9.12", False),
+        ("system", "8.10", False),
+    ],
+)
+def test_holder_openconnect_minimum(
+    th_env, run_th, state, loopback_holder, mode, version, outdated
+):
+    env, _ = th_env
+    _configure(env, _SSH + f'vpn_mode = "{mode}"\n' + _VPN)
+    loopback_holder("lab")
+    state.update(
+        lambda data: data["replies"].update(
+            {"openconnect --version": {"stdout": f"OpenConnect version v{version}\n"}}
+        )
+    )
+    report = _doctor(
+        run_th, int(outdated), namespace="office" if mode == "namespace" else None
+    )
+    row = _programs(report["data"]["places"][1])["openconnect"]
+    assert row["version"] == version
+    assert row["minimum"] == ("8.20" if mode == "namespace" else None)
+    assert [p["code"] for p in report["problems"]] == (
+        ["program-outdated"] if outdated else []
+    )
+    if outdated:
+        assert "openconnect 8.20 or newer" in report["problems"][0]["message"]
+
+
 @pytest.mark.parametrize("version", [None, "12.0"])
 def test_globalprotect_uses_the_macos_extra(th_env, monkeypatch, calls, version):
     env, _ = th_env
@@ -220,7 +256,7 @@ def test_ssh_holder_unavailable(th_env, run_th, state, mismatch):
         )
         state.update(
             lambda data: data["hosts"].update(
-                lab={command: {"stdout": json.dumps({"interface": 2})}}
+                lab={command: {"stdout": json.dumps({"interface": 1})}}
             )
         )
     reply = _doctor(run_th, 1)
@@ -300,6 +336,164 @@ def test_healthy_doctor_is_read_only(th_env, run_th, state, calls, loopback_hold
         in result.stdout
     )
     assert "Alpine 3.23" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "reason, fix",
+    [
+        (None, None),
+        (
+            "userns-denied",
+            "Ask an administrator to allow unprivileged user namespaces "
+            "(user.max_user_namespaces above 0; on Ubuntu 24.04 or later, "
+            "kernel.apparmor_restrict_unprivileged_userns=0), or use another holder.",
+        ),
+        (
+            "tun-missing",
+            "Ask an administrator to load the tun module so that /dev/net/tun exists, "
+            "or use another holder.",
+        ),
+        (
+            "tun-denied",
+            "Ask an administrator to allow /dev/net/tun in user namespaces "
+            "(mode 0666; on Ubuntu 24.04 or later, "
+            "kernel.apparmor_restrict_unprivileged_userns=0), or use another holder.",
+        ),
+        ("unsupported-platform", 'Use a Linux holder for vpn_mode = "namespace".'),
+    ],
+)
+def test_namespace_doctor_capability(
+    th_env, run_th, state, calls, loopback_holder, reason, fix
+):
+    env, _ = th_env
+    _configure(env, _SSH + 'vpn_mode = "namespace"\n' + _VPN + _TAILNET)
+    remote = loopback_holder("lab")
+    capability = {
+        "available": reason is None,
+        "reason": reason,
+        "detail": "test detail" if reason else None,
+    }
+    state.update(lambda data: data["replies"].update({"netns capability": capability}))
+    assert all(
+        (remote / "bin" / program).exists()
+        for program in ("sudo", "vpn-slice", "ip", "dig")
+    )
+    reply = _doctor(run_th, int(reason is not None), namespace="office")
+    place = reply["data"]["places"][1]
+    assert place["namespace"] == capability
+    programs = _programs(place)
+    assert set(programs) == {"python3", "openconnect", "tailscale"}
+    assert {
+        name for name, row in programs.items() if row["install"] is not None
+    } == set()
+    assert programs["tailscale"]["version"] == "1.2.3"
+    assert reply["problems"] == (
+        [
+            {
+                "code": "namespace-unavailable",
+                "message": f"office cannot use namespace mode: {reason} (test detail).",
+                "fix": fix,
+            }
+        ]
+        if reason
+        else []
+    )
+    human = run_th("doctor")
+    assert human.returncode == int(reason is not None)
+    status = "available" if reason is None else f"unavailable ({reason})"
+    assert f"office namespace mode: {status}" in human.stdout.splitlines()
+    assert {c["program"] for c in calls()}.isdisjoint(
+        {"sudo", "vpn-slice", "ip", "dig", "python3"}
+    )
+    assert not paths.ssh_control_dir(env).exists()
+
+
+def test_namespace_doctor_without_vpn_has_no_vpn_requirements(
+    th_env, run_th, state, loopback_holder
+):
+    env, _ = th_env
+    _configure(env, _SSH + 'vpn_mode = "namespace"\n')
+    remote = loopback_holder("lab")
+    (remote / "bin/openconnect").unlink()
+    capability = {"available": False, "reason": "tun-missing", "detail": "missing"}
+    state.update(lambda data: data["replies"].update({"netns capability": capability}))
+    report = _doctor(run_th, 0, namespace="office")
+    assert report["data"]["places"][1]["programs"] == []
+    assert report["data"]["places"][1]["namespace"] == capability
+
+
+def _script_hello(state, *, version):
+    command = shlex.join(
+        ["exec", "/bin/sh", "-c", interface._LAUNCHER, "tunnelholder", "agent", "hello"]
+    )
+    hello = {
+        "interface": interface.INTERFACE_VERSION,
+        "python": version,
+        "system": {"id": "debian", "id_like": [], "platform": "Linux"},
+    }
+    state.update(
+        lambda data: data["hosts"]["lab"].update(
+            {command: {"stdout": json.dumps(hello)}}
+        )
+    )
+
+
+def test_ssh_doctor_uses_the_archive_python(
+    th_env, run_th, state, calls, loopback_holder
+):
+    env, _ = th_env
+    _configure(env, _SSH + _VPN)
+    loopback_holder("lab")
+    _script_hello(state, version="3.12.1")
+    state.update(
+        lambda data: data["replies"].update(
+            {"python3 --version": {"stdout": "Python 3.9.0\n"}}
+        )
+    )
+    report = _doctor(run_th, 0)
+    assert _programs(report["data"]["places"][1])["python3"]["version"] == "3.12.1"
+    assert any(
+        c["program"] == "python3" and c["args"] == ["--version"] for c in calls()
+    )
+
+
+def test_namespace_doctor_fixes_for_its_required_programs(
+    th_env, run_th, state, loopback_holder
+):
+    env, _ = th_env
+    _configure(env, _SSH + 'vpn_mode = "namespace"\n' + _VPN)
+    remote = loopback_holder("lab")
+    (remote / "bin/openconnect").unlink()
+    _script_hello(state, version="3.10.1")
+    report = _doctor(run_th, 1, namespace="office")
+    assert [(p["code"], p["fix"]) for p in report["problems"]] == [
+        (
+            "program-outdated",
+            "Install Python 3.11 or newer under the home directory, for example with "
+            "uv python install 3.12, then run th holder provision office.",
+        ),
+        (
+            "program-missing",
+            "Install openconnect under the home directory; see the holders page.",
+        ),
+    ]
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="a local namespace-mode holder needs a Linux client",
+)
+def test_local_namespace_doctor_uses_the_archive_python(th_env, run_th, calls):
+    env, _ = th_env
+    _configure(env, '[holder.office]\nkind = "local"\nvpn_mode = "namespace"\n' + _VPN)
+    report = _doctor(run_th, 0, namespace="office")
+    programs = _programs(report["data"]["places"][1])
+    assert set(programs) == {"python3", "openconnect"}
+    assert programs["python3"]["found"]
+    assert programs["python3"]["version"] == sys.version.split()[0]
+    assert {c["program"] for c in calls()}.isdisjoint(
+        {"sudo", "vpn-slice", "ip", "dig", "python3"}
+    )
 
 
 def test_doctor_config_error(th_env, run_th, calls):

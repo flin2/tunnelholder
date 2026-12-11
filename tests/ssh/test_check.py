@@ -1,3 +1,5 @@
+import shlex
+
 import pytest
 
 from tunnelholder import paths, run
@@ -54,6 +56,38 @@ def test_clean_install_passes_in_render_order(
     assert f"{installed}:3" in include
     assert str(paths.ssh_include_path(env)) in generated
     assert [line.split()[1] for line in checks] == [alias.name for alias in aliases]
+
+
+@pytest.mark.parametrize("override", [None, "ProxyJump wrong", "ProxyCommand other"])
+def test_checks_installed_relay_alias(th_env, run_th, example_config, override):
+    env, _ = th_env
+    text = example_config.read_text(encoding="utf-8")
+    example_config.write_text(
+        text.replace("[holder.office]", '[holder.office]\nvpn_mode = "namespace"'),
+        encoding="utf-8",
+    )
+    result = run_th("ssh", "install")
+    assert result.returncode == 0, result.stderr
+    if override is None:
+        result = run_th("ssh", "check")
+        assert result.returncode == 0, result.stderr
+        assert "cluster-office" in result.stdout
+        return
+
+    include = shlex.quote(str(paths.ssh_include_path(env)))
+    paths.ssh_config_path(env).write_text(
+        f"Host cluster-office\n    {override}\nHost *\n    Include {include}\n",
+        encoding="utf-8",
+    )
+    result = run_th("ssh", "check")
+    assert result.returncode == 1
+    option = override.split()[0].lower()
+    assert f"cluster-office: {option} expected" in result.stderr
+    problems = ssh_problems(load_config(example_config, env), env)
+    assert any(
+        p.code == "ssh-option" and p.message.startswith(f"cluster-office: {option} ")
+        for p in problems
+    )
 
 
 @pytest.mark.parametrize("add_keys", ["", "    AddKeysToAgent yes\n"])

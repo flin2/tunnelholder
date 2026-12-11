@@ -142,7 +142,7 @@ def _sudo(args: list[str], env: Mapping[str, str]) -> None:
 
 
 def start_tunnel(body: dict, result: login.LoginResult, env: Mapping[str, str]) -> None:
-    """Hook for the privileged start, including replacement and verification."""
+    """Hook for the holder's start, including replacement and verification."""
     if executable := paths.test_start_program(env):
         child = subprocess.run(
             [executable, body["tunnel"]["name"]],
@@ -161,7 +161,7 @@ def start_tunnel(body: dict, result: login.LoginResult, env: Mapping[str, str]) 
 
 
 def holder_start(request_id: str, env: Mapping[str, str] = os.environ) -> None:
-    """Claim one request and keep its terminal through the privileged start."""
+    """Claim one request and keep its terminal through the start."""
     try:
         with _operation() as (cancel, cleanup):
             body = interface.load_request(request_id, env)
@@ -174,7 +174,9 @@ def holder_start(request_id: str, env: Mapping[str, str] = os.environ) -> None:
             if running and not body["replace"]:
                 raise _failure("tunnel-running", "The tunnel is already running.")
 
-            _sudo(["-v"], env)
+            system = body["mode"] == "system"
+            if system:
+                _sudo(["-v"], env)
             fifo = _fifo_path(body, request_id, env)
             with cancel.defer():
                 mask = os.umask(0o077)
@@ -198,7 +200,8 @@ def holder_start(request_id: str, env: Mapping[str, str] = os.environ) -> None:
 
             result = login.parse(raw, body["tunnel"])
             with _signals(signal.SIG_IGN, (signal.SIGINT, signal.SIGHUP)):
-                _sudo(["-n", "-v"], env)
+                if system:
+                    _sudo(["-n", "-v"], env)
                 start_tunnel(body, result, env)
     except _Cancelled:
         raise _failure("interrupted", _INTERRUPTED) from None
@@ -543,7 +546,7 @@ def _feed_session(config, holder_name, request_id, env, data, start, cancel, cle
                 ) from None
 
 
-def _refused_request(reply: dict) -> ActionFailed:
+def _refused_request(reply: dict, name: str, holder: str) -> ActionFailed:
     problems = reply.get("problems")
     if (
         isinstance(problems, list)
@@ -557,7 +560,16 @@ def _refused_request(reply: dict) -> ActionFailed:
             for problem in problems
         )
     ):
-        return ActionFailed(Problem(**problem) for problem in problems)
+        return ActionFailed(
+            Problem(
+                problem["code"],
+                problem["message"],
+                f"th tunnel down {name} --on {holder}"
+                if problem["code"] == "tunnel-other-mode"
+                else problem["fix"],
+            )
+            for problem in problems
+        )
     return _failure("request-failed", "The holder refused the tunnel request.")
 
 
@@ -592,7 +604,7 @@ def client_start(
                     "holder-reply", "The holder returned an invalid request reply."
                 )
             if status:
-                raise _refused_request(reply)
+                raise _refused_request(reply, tunnel_name, holder_name)
             if reply.get("running") is True and not replace:
                 output.note(
                     f"Tunnel {tunnel_name!r} is already running. "

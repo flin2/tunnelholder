@@ -66,6 +66,8 @@ def assert_document_commands(path: Path) -> None:
         location = f"{path}:{line}: {command}"
         try:
             args = shlex.split(match["args"].replace("\\\n", ""), comments=True)
+            if args[-2:-1] == [">"]:
+                args = args[:-2]  # The shell handles a trailing stdout redirect.
             parsed, unknown = parser.parse_known_args(args)
         except (ValueError, TunnelHolderError) as error:
             pytest.fail(f"{location}: {error}")

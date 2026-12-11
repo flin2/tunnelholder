@@ -219,6 +219,44 @@ def test_alias_mismatch_precedes_any_connection(th_env, run_th, calls, override,
     assert not [call for call in calls() if call["program"] == "limactl"]
 
 
+@pytest.mark.parametrize("override", [None, "ProxyJump wrong", "ProxyCommand other"])
+def test_checks_relay_alias_before_contacting_holder(th_env, run_th, calls, override):
+    env, _ = th_env
+    _configure(
+        env,
+        run_th,
+        _SSH.replace('kind = "ssh"', 'kind = "ssh"\nvpn_mode = "namespace"')
+        + """
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.cluster]
+host = "login.example.edu"
+tunnel = "campus"
+routes = ["office"]
+""",
+    )
+    if override is None:
+        rows = _check(
+            run_th,
+            failure=("holder-unreachable", "ssh -- alice@office.example.org true"),
+        )
+        expected = "ok"
+    else:
+        include = shlex.quote(str(paths.ssh_include_path(env)))
+        paths.ssh_config_path(env).write_text(
+            f"Host cluster-office\n    {override}\nHost *\n    Include {include}\n",
+            encoding="utf-8",
+        )
+        rows = _check(run_th, failure=("alias-mismatch", "th ssh check"))
+        assert not _ssh_sessions(calls())
+        expected = "fail"
+    assert [(r["subject"], r["result"]) for r in rows if r["group"] == "aliases"] == [
+        ("cluster-office", expected)
+    ]
+
+
 def test_unreachable_holder_is_asked_once(th_env, run_th, calls, listening_port):
     env, _ = th_env
     _configure(
@@ -287,7 +325,7 @@ def test_holder_interface_errors(
     holder = loopback_holder("office.example.org", installed=installed)
     if installed:
         (holder / ".local/bin/tunnelholder").write_text(
-            '#!/bin/sh\nprintf \'%s\\n\' \'{"interface":2,"version":"0.99"}\'\n',
+            '#!/bin/sh\nprintf \'%s\\n\' \'{"interface":1,"version":"0.99"}\'\n',
             encoding="utf-8",
         )
     _check(run_th, "office", failure=(code, fix))

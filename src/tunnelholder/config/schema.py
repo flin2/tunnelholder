@@ -82,6 +82,15 @@ FIELDS = (
         required="yes",
     ),
     Field(
+        "holder",
+        "vpn_mode",
+        str,
+        "Run VPN tunnels in system or namespace mode",
+        ("ssh", "local"),
+        default="system",
+        allowed=("system", "namespace"),
+    ),
+    Field(
         "tunnel",
         "kind",
         str,

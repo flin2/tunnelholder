@@ -24,6 +24,7 @@ class HolderState:
     observed: bool = True
     problem: Problem | None = None
     system: dict | None = None
+    python: str | None = None
 
 
 def holder_state(config: Config, env: Mapping[str, str], name: str) -> HolderState:
@@ -67,11 +68,13 @@ def holder_state(config: Config, env: Mapping[str, str], name: str) -> HolderSta
         return HolderState("unreachable")
     version = reply.get("version")
     system = reply.get("system")
+    python = reply.get("python")
     return HolderState(
         "running",
         version if isinstance(version, str) else None,
         reply["interface"],
         system=system if isinstance(system, dict) else None,
+        python=python if isinstance(python, str) else None,
     )
 
 
@@ -115,7 +118,11 @@ def _vpn_fields(observation: VpnObservation | None) -> dict:
     if observation is None:
         return {"state": "unknown"}
     health = observation.health()
-    state = "degraded" if health in {"mismatch", "orphaned interface"} else health
+    state = (
+        "degraded"
+        if health in {"mismatch", "orphaned interface", "other mode"}
+        else health
+    )
     # The record outlives its process, so its interface and start time are
     # reported only while the tunnel is up or degraded.
     if observation.entry is None or state not in {"up", "degraded"}:

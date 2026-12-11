@@ -120,11 +120,12 @@ def _ssh_config(config, env, user=""):
     path.write_text(user + render_text(config, env), encoding="utf-8")
 
 
-def _report_payload(sections):
+def _report_payload(sections, context=None):
     return {
-        "interface": 1,
+        "interface": 2,
         "sections": sections,
-        "tunnels": [_MAX_NAME],
+        "context": context,
+        "tunnels": [_MAX_NAME] if context is None else [],
         "hosts": ["198.51.100.6"],
         "probes": [["198.51.100.6", 2222]],
     }
@@ -162,13 +163,14 @@ def test_globalprotect_definition_defaults(config):
 
 
 def test_tailscale_definition_defaults(config, monkeypatch):
-    config = replace(config, tunnels={"tailnet": Tunnel(kind="tailscale")})
+    config = _namespace_holder(config, "office")
     monkeypatch.setattr(interface.socket, "gethostname", lambda: "Desk_Top.example.org")
     payload = interface.request_payload(config, "tailnet", "office", replace=True)
     assert payload == {
-        "interface": 1,
+        "interface": 2,
         "client": "desk-top",
         "replace": True,
+        "mode": "system",
         "tunnel": {
             "name": "tailnet",
             "kind": "tailscale",
@@ -187,12 +189,27 @@ def test_tailscale_definition_defaults(config, monkeypatch):
     }
 
 
+def _namespace_holder(config, name):
+    holder = replace(config.holders[name], vpn_mode="namespace")
+    return replace(config, holders={**config.holders, name: holder})
+
+
+def test_lima_request_mode(config):
+    assert config.holders["store"].vpn_mode is None
+    assert interface.holder_mode(config.holders["store"]) == "system"
+    assert (
+        interface.request_payload(config, _MAX_NAME, "store", replace=False)["mode"]
+        == "system"
+    )
+
+
 def test_round_trips(th_env, config, loopback_holder, calls):
     env, home = th_env
     remote = loopback_holder("vm")
     request = interface.request_payload(config, _MAX_NAME, "office", replace=False)
+    assert request["mode"] == "system"
     hello = {
-        "interface": 1,
+        "interface": 2,
         "version": __version__,
         "python": platform.python_version(),
         "system": {"platform": platform.system(), "id": None, "id_like": []},
@@ -207,7 +224,7 @@ def test_round_trips(th_env, config, loopback_holder, calls):
         request_id = reply["request"]
         assert len(request_id) == 24
         assert reply == {
-            "interface": 1,
+            "interface": 2,
             "request": request_id,
             "problems": [],
             "running": False,
@@ -246,6 +263,42 @@ def test_round_trips(th_env, config, loopback_holder, calls):
 
 
 @pytest.mark.parametrize(
+    "holder",
+    [
+        "office",
+        pytest.param(
+            "lab",
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux"),
+                reason="a local namespace-mode holder needs a Linux client",
+            ),
+        ),
+    ],
+)
+def test_namespace_request_round_trips(th_env, config, loopback_holder, calls, holder):
+    env, home = th_env
+    holder_home = loopback_holder("vm") if holder == "office" else home
+    config = _namespace_holder(config, holder)
+    request = interface.request_payload(config, _MAX_NAME, holder, replace=False)
+    assert request["mode"] == "namespace"
+    code, reply = interface.run_session(
+        config, holder, "request", payload=request, env=env
+    )
+    assert code == 0
+    request_id = reply["request"]
+    assert len(request_id) == 24
+    assert reply == {
+        "interface": 2,
+        "request": request_id,
+        "problems": [],
+        "running": False,
+    }
+    file = holder_home / "run/tunnelholder/requests" / f"{request_id}.json"
+    assert json.loads(file.read_text(encoding="utf-8"))["body"] == request
+    assert all(call["program"] != "sudo" for call in calls())
+
+
+@pytest.mark.parametrize(
     "installed, expected", [(False, "holder-missing"), (True, "holder-version")]
 )
 def test_check_hello_refusal(
@@ -255,13 +308,15 @@ def test_check_hello_refusal(
     home = loopback_holder("vm", installed=installed)
     if installed:
         (home / ".local/bin/tunnelholder").write_text(
-            "#!/bin/sh\nprintf '%s\\n' '{\"interface\": 2}'\n", encoding="utf-8"
+            "#!/bin/sh\nprintf '%s\\n' '{\"interface\": 1}'\n", encoding="utf-8"
         )
     with pytest.raises(ActionFailed) as failure:
         interface.check_hello(config, "office", env=env)
     assert failure.value.exit_code == 1
     (problem,) = failure.value.problems
     assert (problem.code, problem.fix) == (expected, "th holder provision office")
+    if installed:
+        assert "does not speak interface 2. It reports interface 1." in problem.message
     assert [call["program"] for call in calls()] == ["ssh", "ssh"]
 
 
@@ -290,7 +345,68 @@ def test_invalid_definition(run_th, th_env, config, field, value):
 
 
 @pytest.mark.parametrize(
-    "raw", [" " * (1024 * 1024 + 1), "{} {}", "null", '{"interface":1,"interface":1}']
+    "case",
+    [
+        "version-1",
+        "version-1-shape",
+        "unknown-key",
+        "missing-mode",
+        "unknown-mode",
+        "namespace-tailnet",
+    ],
+)
+def test_invalid_request(run_th, th_env, config, case):
+    env, _ = th_env
+    name = "tailnet" if case == "namespace-tailnet" else _MAX_NAME
+    data = interface.request_payload(config, name, "office", replace=False)
+    if case in {"version-1", "version-1-shape"}:
+        data["interface"] = 1
+        if case == "version-1-shape":
+            del data["mode"]
+    elif case == "unknown-key":
+        data["extra"] = None
+    elif case == "missing-mode":
+        del data["mode"]
+    else:
+        data["mode"] = "other" if case == "unknown-mode" else "namespace"
+    result = run_th("agent", "request", input=json.dumps(data))
+    assert result.returncode == 2
+    reply = json.loads(result.stdout)
+    assert reply["interface"] == 2
+    assert reply["problems"][0]["code"] == "invalid-agent-input"
+    if case == "version-1":
+        assert "must use interface version 2" in result.stderr
+    assert not paths.runtime_dir(env).exists()
+
+
+@pytest.mark.parametrize("section", ["tunnels", "tailnet", "programs", "namespace"])
+def test_report_rejects_context_free_section_with_context(run_th, section):
+    payload = _report_payload([section], context=_MAX_NAME)
+    result = run_th("agent", "report", input=json.dumps(payload))
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {}
+    assert "allows only routes and probes" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"context": "../campus"},
+        {"context": 123},
+        {"tunnels": None},
+        {"tunnels": [_MAX_NAME]},
+        {"interface": 1},
+    ],
+)
+def test_report_rejects_invalid_context_request(run_th, change):
+    payload = {**_report_payload(["routes"], context=_MAX_NAME), **change}
+    result = run_th("agent", "report", input=json.dumps(payload))
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {}
+
+
+@pytest.mark.parametrize(
+    "raw", [" " * (1024 * 1024 + 1), "{} {}", "null", '{"interface":2,"interface":2}']
 )
 def test_invalid_json(run_th, th_env, raw):
     env, _ = th_env
@@ -386,7 +502,7 @@ def test_ready(th_env, config, loopback_holder, progress):
                     start.kill()
     if progress == "sudo-passed":
         assert code == 0
-        assert reply == {"interface": 1, "ready": True}
+        assert reply == {"interface": 2, "ready": True}
     else:
         assert code == 1
         assert reply["ready"] is False
@@ -567,7 +683,7 @@ config = load_config(paths.config_path())
 print(interface.run_session(config, "office", *sys.argv[1:])[0])
 print(sys.stdin.read())
 """
-_HELLO = {"interface": 1, "version": "0", "python": "3", "system": {}}
+_HELLO = {"interface": 2, "version": "0", "python": "3", "system": {}}
 
 
 def _fake_holder(home, replies, code=0):
@@ -588,7 +704,7 @@ def test_no_input_sessions(th_env, config, loopback_holder, verb, argument):
     env, _ = th_env
     _fake_holder(
         loopback_holder("vm"),
-        {"hello": _HELLO, "ready": {"interface": 1, "ready": True}},
+        {"hello": _HELLO, "ready": {"interface": 2, "ready": True}},
     )
     result = subprocess.run(
         [sys.executable, "-c", _CLIENT, verb, *argument],
@@ -605,18 +721,18 @@ def test_no_input_sessions(th_env, config, loopback_holder, verb, argument):
 @pytest.mark.parametrize(
     "verb, reply, code, problem",
     [
-        ("ready", {"interface": 2, "ready": True}, 0, "holder-version"),
-        ("request", {"interface": 1, "request": "a" * 23}, 0, "holder-reply"),
-        ("ready", {"interface": 1, "ready": True}, 1, "holder-reply"),
+        ("ready", {"interface": 1, "ready": True}, 0, "holder-version"),
+        ("request", {"interface": 2, "request": "a" * 23}, 0, "holder-reply"),
+        ("ready", {"interface": 2, "ready": True}, 1, "holder-reply"),
         ("report", {"routes": None, "probes": []}, 0, "holder-reply"),
     ],
 )
 def test_reply_checks(th_env, config, loopback_holder, verb, reply, code, problem):
     env, _ = th_env
     _fake_holder(loopback_holder("vm"), {"hello": _HELLO, verb: reply}, code)
-    assert interface.check_hello(config, "office", env=env)["interface"] == 1
+    assert interface.check_hello(config, "office", env=env)["interface"] == 2
     argument = _REQUEST_ID if verb == "ready" else None
-    payload = {"report": _report_payload(["routes"]), "request": {"interface": 1}}
+    payload = {"report": _report_payload(["routes"]), "request": {"interface": 2}}
     with pytest.raises(ActionFailed) as failure:
         interface.run_session(
             config, "office", verb, argument, payload=payload.get(verb), env=env
@@ -626,6 +742,31 @@ def test_reply_checks(th_env, config, loopback_holder, verb, reply, code, proble
     assert found.code == problem
     if problem == "holder-version":
         assert found.fix == "th holder provision office"
+
+
+@pytest.mark.parametrize(
+    "context_reply",
+    [
+        {},
+        {"context": {"tunnel": _MAX_NAME, "available": False}},
+        {"context": {"tunnel": _MAX_NAME, "available": False}, "tunnels": []},
+    ],
+)
+def test_context_reply_requires_exact_keys(
+    th_env, config, loopback_holder, context_reply
+):
+    env, _ = th_env
+    reply = {"routes": _REPORT["routes"], **context_reply}
+    _fake_holder(loopback_holder("vm"), {"report": reply})
+    payload = _report_payload(["routes"], context=_MAX_NAME)
+    if context_reply.keys() == {"context"}:
+        assert interface.run_session(
+            config, "office", "report", payload=payload, env=env
+        ) == (0, reply)
+    else:
+        with pytest.raises(ActionFailed) as failure:
+            interface.run_session(config, "office", "report", payload=payload, env=env)
+        assert failure.value.problems[0].code == "holder-reply"
 
 
 _ALPINE = """NAME="Alpine Linux"
@@ -657,6 +798,28 @@ def test_hello_system(th_env, config, loopback_holder):
         "store": {"platform": platform.system(), "id": "debian", "id_like": []},
         "lab": {"platform": platform.system(), "id": None, "id_like": []},
     }
+
+
+def test_local_command_uses_installed_package_from_caller_directory(th_env, tmp_path):
+    env, _ = th_env
+    decoy = tmp_path / "tunnelholder"
+    decoy.mkdir()
+    (decoy / "__init__.py").write_text(
+        'raise RuntimeError("imported the decoy package")\n', encoding="utf-8"
+    )
+    result = subprocess.run(
+        [*interface._local_command(), "agent", "hello"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    reply = json.loads(result.stdout)
+    assert reply["interface"] == interface.INTERFACE_VERSION
+    assert reply["version"] == __version__
 
 
 _ARCHIVE_CLIENT = """
@@ -695,4 +858,4 @@ def test_zipapp_local_child(th_env, config):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == f"1 {archive}\n"
+    assert result.stdout == f"2 {archive}\n"

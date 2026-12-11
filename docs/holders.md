@@ -6,6 +6,8 @@ A holder is the Linux machine that runs the tunnels. Choose one of three kinds:
 - [Existing Linux holder](#existing-linux-holder), `kind = "ssh"`: a Linux machine or VM that your Mac or Linux client already reaches over SSH.
 - [Linux workstation as its own holder](#linux-workstation-as-its-own-holder), `kind = "local"`: the Linux computer you work at runs the VPN itself.
 
+Use [namespace mode](#linux-holder-without-root) on an SSH or local holder if you need to run the VPN without root.
+
 ## Lima
 
 Follow the [Mac quick start](quick-start.md) to install the client, create the guest and open your first SSH session. The guest requires Lima 2.1.2 or newer. The managed guest uses Alpine 3.23 with one CPU, 1 GiB of RAM and a 4 GiB disk by default. Browser sign-in runs on the client, so a guest with no desktop can hold several tunnels within that budget. The template has no host mounts, forwarded SSH agent, container runtime or inherited proxy environment. The guest user follows Lima's rule. It uses the login name if it matches `[a-z_][a-z0-9_-]*` and differs from `admin`, and otherwise uses `lima`.
@@ -62,7 +64,7 @@ From your client, open a shell on the holder. Substitute your holder's SSH user 
 ssh alice@office.example.edu
 ```
 
-In that shell on the existing Linux holder, install the VPN tools under the account you use to manage the holder. It needs Python 3.11 or newer, `ip` (from iproute2) and working `sudo`. The commands below install OpenConnect, the `dig` DNS lookup tool and the `vpn-slice` route helper on Debian-family systems. The last command needs uv on the holder. If the holder has none, install it there with uv's [standalone installer](../README.md#install-on-your-client), then run `exit` and open the holder shell again. If sudo asks for a password, enter the holder account's password.
+In that shell on the existing Linux holder, install the VPN tools under the account you use to manage the holder. It needs Python 3.11 or newer, `ip` (from iproute2) and working `sudo`. The commands below install OpenConnect, the `dig` DNS lookup tool and the `vpn-slice` route helper on Debian or Ubuntu. The last command needs uv on the holder. If the holder has none, install it there with uv's [standalone installer](../README.md#install-on-your-client), then run `exit` and open the holder shell again. If sudo asks for a password, enter the holder account's password.
 
 ```sh
 sudo apt install openconnect bind9-dnsutils
@@ -135,7 +137,7 @@ ssh cluster-office
 
 Use this path when you work on the same Linux machine that will run the VPN. This example uses GlobalProtect and opens an SSH session from the workstation. The workstation keeps its own firewall and default route; TunnelHolder adds the VPN's interface and the host routes for your destinations.
 
-On the workstation, [install TunnelHolder](../README.md#install-on-your-client) and [the Linux GlobalProtect sign-in helper](tunnels.md#linux-client). On a Debian-family workstation install the VPN tools below. The workstation also needs Python 3.11 or newer, `ip` (from iproute2) and working `sudo`. If sudo prompts, enter your workstation account's password.
+On the workstation, [install TunnelHolder](../README.md#install-on-your-client) and [the Linux GlobalProtect sign-in helper](tunnels.md#linux-client). On a Debian or Ubuntu workstation install the VPN tools below. The workstation also needs Python 3.11 or newer, `ip` (from iproute2) and working `sudo`. If sudo prompts, enter your workstation account's password.
 
 ```sh
 sudo apt install openconnect bind9-dnsutils
@@ -197,6 +199,199 @@ th tunnel up lab --on office
 ```
 
 Then run `th check cluster-office --no-login` and `ssh cluster-office` as above. After sleep or a network change, follow [VPN renewal and recovery](tunnels.md#renew-a-vpn-or-restore-a-route) instead.
+
+## Linux holder without root
+
+Choose namespace mode if you have an ordinary Linux account and need to reach VPN destinations over SSH. The holder can be a separate Linux machine you reach over SSH or the Linux workstation you already use. Each VPN has a private network namespace, a separate set of interfaces and routes. Only SSH through the generated VPN aliases uses it. A shell or job on the holder uses the holder's ordinary network. Use a holder whose administrators you trust with your VPN session, and check both the holder's and the VPN provider's rules of use.
+
+The holder needs Python 3.11 or newer and OpenConnect, the VPN client TunnelHolder runs there. Namespace mode requires none of `sudo`, `ip`, `dig` or `vpn-slice`.
+
+### Check the holder
+
+Before installing anything, check whether the holder's login manager will stop the VPN when the SSH session that started it closes. Run this in a shell on the holder as your ordinary account. For a separate holder, open that shell from the client with `ssh alice@office.example.edu`, substituting your SSH user and host. Verify the host key against a trusted source if prompted.
+
+```sh
+busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses
+```
+
+Continue if the result is `b false`. With `b true`, this setup is unsupported unless the administrator excludes your account from session cleanup (for example, with `KillExcludeUsers`). If the command is unavailable or fails, ask the administrator whether `KillUserProcesses=yes` applies to your account before continuing. Enabling lingering keeps the user service manager alive, but the VPN still ends if logind cleans up its session. See [session cleanup](troubleshooting.md#the-vpn-ends-when-the-starting-ssh-session-closes). On a separate holder, run `exit` to return to the client.
+
+For a separate holder, run this from your client with your holder's SSH user and host. Verify the host key against a trusted source if prompted. The output shows the Python version that non-interactive SSH finds.
+
+```sh
+ssh alice@office.example.edu python3 --version
+```
+
+On a local holder, check `python3 --version` in the workstation terminal. TunnelHolder needs Python 3.11 or newer. For the remaining holder checks, open a shell on the separate holder with the same SSH login as above, or use the local workstation terminal.
+
+If Python is missing or older than 3.11, use uv to install it. If `uv --version` gives a command-not-found error in the holder shell, install uv there.
+
+```sh
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Open a new holder shell if needed for `uv --version` to print its version. If you need the newer Python, install it in your home directory on the holder. Expect `Python 3.12` with its patch version.
+
+```sh
+UV_PYTHON_BIN_DIR="$HOME/.local/bin" uv python install 3.12
+"$HOME/.local/bin/python3.12" --version
+```
+
+In a shell on the Linux holder as your ordinary account, run the following test. If you installed Python with uv above, use `"$HOME/.local/bin/python3.12"` in place of `python3` on the first line. Expect `namespace: ok`. The test creates a temporary virtual network device inside the test process's namespace and releases it when the process exits.
+
+```sh
+python3 - <<'EOF'
+import ctypes, fcntl, os, platform, struct
+
+uid, gid = os.getuid(), os.getgid()
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.unshare(0x10000000 | 0x40000000):
+    raise SystemExit(f"namespace: denied (unshare: {os.strerror(ctypes.get_errno())})")
+try:
+    with open("/proc/self/setgroups", "w") as groups:
+        groups.write("deny")
+    with open("/proc/self/uid_map", "w") as uid_map:
+        uid_map.write(f"0 {uid} 1\n")
+    with open("/proc/self/gid_map", "w") as gid_map:
+        gid_map.write(f"0 {gid} 1\n")
+except OSError as error:
+    raise SystemExit(f"namespace: denied (writing maps: {error})")
+try:
+    tunsetiff = 0x800454CA if platform.machine().startswith(("ppc", "powerpc")) else 0x400454CA
+    with open("/dev/net/tun", "r+b", buffering=0) as tun:
+        fcntl.ioctl(tun, tunsetiff, struct.pack("16sH22x", b"t0", 0x1001))
+except FileNotFoundError as error:
+    raise SystemExit(f"namespace: denied (missing /dev/net/tun: {error})")
+except OSError as error:
+    raise SystemExit(f"namespace: denied (opening /dev/net/tun or TUNSETIFF: {error})")
+print("namespace: ok")
+EOF
+```
+
+If the test prints `namespace: denied`, follow the administrator request for the operation it names, or choose another holder. For `unshare` or writing maps, see [userns-denied](troubleshooting.md#userns-denied). For a missing `/dev/net/tun`, see [tun-missing](troubleshooting.md#tun-missing). For a refusal when opening the device or running `TUNSETIFF`, see [tun-denied](troubleshooting.md#tun-denied).
+
+### Find or install OpenConnect
+
+Namespace mode requires OpenConnect 8.20 or newer. On the holder, check for OpenConnect. TunnelHolder looks in `~/.local/bin`, `/usr/sbin`, `/usr/local/sbin` and `/usr/bin` in that order, then on the holder's command `PATH`. For an SSH holder this is the non-interactive SSH `PATH`. The command below checks the same directories in your shell and prints a path if it finds one. If it finds a binary through your interactive shell's `PATH` alone, link that executable as `~/.local/bin/openconnect` so the holder can also find it over SSH.
+
+```sh
+PATH="$HOME/.local/bin:/usr/sbin:/usr/local/sbin:/usr/bin:$PATH" command -v openconnect
+```
+
+No output means OpenConnect is missing from the searched paths. On Debian or Ubuntu, if the repository offers OpenConnect 8.20 or newer, you can unpack the distribution package below with the system's own package tools, `apt-get` and `dpkg`. The conda-forge and Homebrew routes require Conda or Homebrew, respectively, to be installed already. Choose one route.
+
+**conda-forge.** On the holder, with Conda installed and available in your shell, create an environment in your home directory and link its binary. The last command should print the OpenConnect version. [conda-forge package](https://anaconda.org/conda-forge/openconnect)
+
+```sh
+(
+    set -e
+    conda create --prefix "$HOME/.local/opt/openconnect-conda" --channel conda-forge openconnect
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$HOME/.local/opt/openconnect-conda/bin/openconnect" "$HOME/.local/bin/openconnect"
+    "$HOME/.local/bin/openconnect" --version
+)
+```
+
+**Homebrew on Linux.** On the holder, use this if Homebrew and its prerequisites are already installed and your account can write to its prefix. The last command should print the OpenConnect version. [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux), [OpenConnect formula](https://formulae.brew.sh/formula/openconnect)
+
+```sh
+(
+    set -e
+    brew install openconnect
+    prefix=$(brew --prefix openconnect)
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$prefix/bin/openconnect" "$HOME/.local/bin/openconnect"
+    "$HOME/.local/bin/openconnect" --version
+)
+```
+
+**Unpack a distribution package.** On a Debian or Ubuntu holder with `apt-get`, `dpkg` and working distribution repositories, download the packages matching your release and architecture. The block unpacks them under `~/.local/opt/openconnect` and creates a launcher with `LD_LIBRARY_PATH` for the unpacked libraries. Expect the OpenConnect version. [Debian package and dependencies](https://packages.debian.org/trixie/openconnect)
+
+```sh
+(
+    set -eC
+    install_dir="$HOME/.local/opt/openconnect"
+    mkdir -p "$install_dir/root" "$HOME/.local/bin"
+    package_dir=$(mktemp -d "$install_dir/packages.XXXXXX")
+    cd "$package_dir"
+    apt-get download openconnect libopenconnect5
+    for package in ./*.deb; do
+        dpkg -x "$package" "$install_dir/root"
+    done
+    cat > "$HOME/.local/bin/openconnect" <<'EOF'
+#!/bin/sh
+root="$HOME/.local/opt/openconnect/root"
+for lib in "$root"/usr/lib/*-linux-* "$root"/lib/*-linux-* "$root/usr/lib"; do
+    [ -d "$lib" ] || continue
+    LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
+export LD_LIBRARY_PATH
+exec "$root/usr/sbin/openconnect" "$@"
+EOF
+    chmod 755 "$HOME/.local/bin/openconnect"
+    "$HOME/.local/bin/openconnect" --version
+)
+```
+
+If the launcher reports a missing shared library, consult `apt-cache depends openconnect libopenconnect5` on the holder. Download the corresponding library package for the holder's release with `apt-get download`, extract it to `~/.local/opt/openconnect/root` with `dpkg -x` and run `"$HOME/.local/bin/openconnect" --version` again.
+
+### Configure, provision and connect
+
+For a separate holder, run `exit` to return to the client. On your client, [install TunnelHolder](../README.md#install-on-your-client) and [the AnyConnect sign-in helper](tunnels.md#cisco-anyconnect). Run `th config init` on the client and open the printed path in an editor. Back up any existing file before replacing it. Copy the [namespace holder example](../examples/namespace-holder.toml) below. Use the tested SSH target, your VPN endpoint and your destination's SSH host and username. The holder must be able to resolve the destination host name to IPv4 before the VPN is up. If the start prints `Cannot resolve '...' to IPv4 on the holder.`, [use the destination's IPv4 address](troubleshooting.md#cannot-resolve-loginexampleedu-to-ipv4-on-the-holder). Add `port` in the destination table if the SSH server uses a port other than 22. For a local Linux holder, set `kind = "local"` and remove the `ssh` line. Keep the table names to use the commands below as written.
+
+```toml
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.edu"
+vpn_mode = "namespace"
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.cluster]
+host = "login.example.edu"
+user = "alice"
+tunnel = "campus"
+```
+
+Run `th config check` on the client and proceed once it reports a valid configuration. TunnelHolder will generate `cluster-office` (destination name, hyphen, holder name). On the client, check which SSH configuration entries already apply to it. This prints diagnostics without connecting.
+
+```sh
+ssh -vG cluster-office >/dev/null
+```
+
+Look for `Applying options for cluster-office`, which identifies a file and line defining that alias, including in files read by `Include`. Inspect any matching host patterns for cluster-specific settings. A line for `*` alone is the default for all hosts. If a tool manages `~/.ssh/config`, check its generated-file header or the tool's settings to see whether it replaces the file on sync.
+
+If the alias is taken, the tool replaces the whole file, or you're unsure whether it preserves edits, [render the separate relay file](ssh.md#use-aliases-without-installing-them), then return here and go straight to `th holder provision office` below. Otherwise, install the alias on the client. If prompted to add an `Include` line manually, [add it](ssh.md#install-and-check). Then verify the installed aliases with `th ssh check`.
+
+```sh
+th ssh install
+```
+
+On the client, provision the holder. Expect `office: TunnelHolder 0.2.0 ready.` with version 0.2.0. For an SSH holder this installs the executable archive at `~/.local/bin/tunnelholder` on the holder. Provisioning keeps `#!/usr/bin/env python3` when `python3` on the non-interactive `PATH` is 3.11 or newer. Otherwise it checks `python3.14`, `python3.13`, `python3.12` and `python3.11` in that order, each on `PATH` and then in `~/.local/bin`, followed by `~/.local/bin/python3`. It writes the absolute path of the first usable interpreter into the archive. On a local holder the client runs the holder code directly and provisioning checks the installed package.
+
+```sh
+th holder provision office
+```
+
+From the client, run `th doctor`. Look for `office namespace mode: available` and apply any dependency fixes on the machine the output names. Then [start the VPN and open your SSH session](tunnels.md#start-check-and-stop-in-namespace-mode).
+
+## Update holders after a client upgrade
+
+After every client upgrade, run `th holder update NAME` on the client for each configured holder, substituting its name. Both `th holder update NAME` and `th holder provision NAME` bring the holder package up to date. Use `update` for routine upgrades because it skips reinstalling a current package.
+
+### Update holders after upgrading to 0.2.0
+
+Version 0.2.0 changes the holder interface to version 2. Upgrade every client that uses a holder before updating that holder, because provisioning it from a client still on 0.1.1 reinstalls the older version. Until a holder speaks interface 2, `th tunnel up TUNNEL`, `th tunnel status`, `th status`, `th check` and `th doctor` can report a `holder-version` problem and suggest `th holder provision NAME`.
+
+For the example holder `office`, run the update from the client. It reports `office: Updated to TunnelHolder 0.2.0.` or `office: TunnelHolder 0.2.0 is current.` if already updated.
+
+```sh
+th holder update office
+```
+
+On the client, run `th holder status office` to verify that it reports `interface 2`.
 
 ## NAT and a manual Wi-Fi bridge
 

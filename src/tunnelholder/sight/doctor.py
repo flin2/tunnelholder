@@ -10,6 +10,7 @@ from ..config import Config
 from ..config.schema import VPN_KINDS
 from ..errors import ActionFailed, Problem
 from ..holder import interface, lima
+from ..tunnel.openconnect import _NAMESPACE_FIXES
 from .status import holder_problem, holder_state, holder_unreachable
 
 _MINIMUM = {
@@ -46,6 +47,7 @@ _SSO_INSTALL = (
     "uv tool install --python 3.11 --with 'setuptools<81' openconnect-sso==0.8.1"
 )
 _VPN_PROGRAMS = ("python3", "openconnect", "vpn-slice", "dig", "ip", "sudo")
+_NAMESPACE_VPN_PROGRAMS = ("python3", "openconnect")
 
 
 def _system(
@@ -110,7 +112,10 @@ def _holder(
     config: Config, name: str, env: Mapping[str, str], can_list_lima: bool
 ) -> dict:
     holder = config.holders[name]
+    namespace = interface.holder_mode(holder) == "namespace"
     place = {"where": name, "system": None, "programs": []}
+    if namespace:
+        place["namespace"] = None
     if holder.kind == "lima" and not can_list_lima:
         return place
     state = holder_state(config, env, name)
@@ -121,6 +126,7 @@ def _holder(
         place["system"], family = _system(
             system["id"], system["id_like"], system["platform"]
         )
+        section = "namespace" if namespace else "programs"
         status, reply = interface.run_session(
             config,
             name,
@@ -131,7 +137,8 @@ def _holder(
             batch=True,
             payload={
                 "interface": interface.INTERFACE_VERSION,
-                "sections": ["programs"],
+                "sections": [section],
+                "context": None,
                 "tunnels": None,
                 "hosts": [],
                 "probes": [],
@@ -139,9 +146,13 @@ def _holder(
         )
         if status or reply is None:
             raise ValueError("No programs report.")
+        if namespace:
+            capability = reply["namespace"]
+            programs = capability["programs"]
+        else:
+            programs = reply["programs"]
         observed = {
-            entry["name"]: (entry["path"], entry["version"])
-            for entry in reply["programs"]
+            entry["name"]: (entry["path"], entry["version"]) for entry in programs
         }
         if any(
             item is not None and not isinstance(item, str)
@@ -149,21 +160,31 @@ def _holder(
             for item in pair
         ):
             raise ValueError("Invalid program path or version.")
+        if namespace:
+            place["namespace"] = {
+                key: capability[key] for key in ("available", "reason", "detail")
+            }
     except (ActionFailed, KeyError, TypeError, AttributeError, ValueError) as error:
         raise ActionFailed(holder_unreachable(config, name), data=place) from error
     kinds = {config.tunnels[tunnel].kind for tunnel in config.tunnels_expected_on(name)}
     required = []
     if kinds.intersection(VPN_KINDS):
-        required.extend(_VPN_PROGRAMS)
+        required.extend(_NAMESPACE_VPN_PROGRAMS if namespace else _VPN_PROGRAMS)
     if holder.kind == "lima":
         required.append("nft")
     if "tailscale" in kinds:
         required.append("tailscale")
     for program in required:
         path, version = observed.get(program, (None, None))
-        place["programs"].append(
-            _program(program, path is not None, version, family, holder.kind)
-        )
+        found = path is not None
+        if program == "python3" and (namespace or holder.kind == "ssh"):
+            found, version = True, state.python
+        row = _program(program, found, version, family, holder.kind)
+        if namespace and program in _NAMESPACE_VPN_PROGRAMS:
+            row["install"] = None
+        if namespace and program == "openconnect":
+            row["minimum"] = "8.20"
+        place["programs"].append(row)
     return place
 
 
@@ -172,18 +193,27 @@ def _version_parts(version: str) -> tuple[int, ...]:
     return tuple(map(int, numeric[0].split("."))) if numeric else ()
 
 
-def _program_problem(where: str, program: dict) -> Problem | None:
+def _program_problem(
+    where: str, program: dict, *, namespace: bool = False
+) -> Problem | None:
     name = program["name"]
     minimum = program["minimum"]
     fix = program["install"] or f"Install {name} on {where}."
     if name == "PyObjC":
         fix = "Install TunnelHolder with the macos extra."
+    elif namespace and name == "openconnect":
+        fix = "Install openconnect under the home directory; see the holders page."
+    elif namespace and name == "python3":
+        fix = (
+            "Install Python 3.11 or newer under the home directory, for example with "
+            f"uv python install 3.12, then run th holder provision {where}."
+        )
+    elif minimum and not program["install"] and program["found"]:
+        fix = f"Install {name} {minimum} or newer on {where}."
     if not program["found"]:
         return Problem("program-missing", f"{where} needs {name}.", fix)
     if minimum and _version_parts(program["version"] or "") < _version_parts(minimum):
         found = program["version"] or "unknown version"
-        if not program["install"]:
-            fix = f"Install {name} {minimum} or newer on {where}."
         return Problem(
             "program-outdated",
             f"{where} needs {name} {minimum} or newer (found {found}).",
@@ -209,8 +239,24 @@ def inspect(config: Config, env: Mapping[str, str]) -> tuple[dict, list[Problem]
             problems.extend(error.problems)
             place = error.data or {"where": name, "system": None, "programs": []}
         places.append(place)
+        capability = place.get("namespace")
+        if (
+            capability is not None
+            and not capability["available"]
+            and any(program["name"] == "openconnect" for program in place["programs"])
+        ):
+            reason, detail = capability["reason"], capability["detail"]
+            problems.append(
+                Problem(
+                    "namespace-unavailable",
+                    f"{name} cannot use namespace mode: {reason} ({detail}).",
+                    _NAMESPACE_FIXES[reason],
+                )
+            )
         for program in place["programs"]:
-            if problem := _program_problem(name, program):
+            if problem := _program_problem(
+                name, program, namespace=capability is not None
+            ):
                 problems.append(problem)
     return {"places": places}, problems
 
@@ -218,6 +264,13 @@ def inspect(config: Config, env: Mapping[str, str]) -> tuple[dict, list[Problem]
 def show(config: Config, report: dict) -> None:
     for place in report["places"]:
         where = place["where"]
+        if capability := place.get("namespace"):
+            status = (
+                "available"
+                if capability["available"]
+                else f"unavailable ({capability['reason']})"
+            )
+            output.out(f"{where} namespace mode: {status}")
         for program in place["programs"]:
             name = program["name"]
             found = program["version"] or ("found" if program["found"] else "missing")

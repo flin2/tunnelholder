@@ -1,7 +1,9 @@
 import os
 import secrets
+import shlex
 import shutil
 import socket
+import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import replace
@@ -14,6 +16,7 @@ from tunnelholder.config import load_config
 from tunnelholder.config.model import Holder
 from tunnelholder.errors import ConfigError
 from tunnelholder.guest import lima_user
+from tunnelholder.holder.interface import _LAUNCHER, _local_command
 from tunnelholder.names import AliasOrigin
 from tunnelholder.run import run
 from tunnelholder.ssh.render import INCLUDE_LINE, render, render_text, socket_id
@@ -38,6 +41,207 @@ def _ssh_options(env, config_path, alias):
         keyword, value = line.split(" ", 1)
         options[keyword].append(value)
     return options
+
+
+_RELAY_EXAMPLE = """\
+default_holder = "lab"
+
+[holder.lab]
+kind = "ssh"
+ssh = "alice@lab.example.edu"
+vpn_mode = "namespace"
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.cluster]
+host = "login.example.edu"
+user = "alice"
+tunnel = "campus"
+routes = ["lab"]
+"""
+_RELAY_ARGS = ["agent", "relay", "--holder", "lab", "campus", "login.example.edu", "22"]
+
+
+@pytest.fixture
+def relay_config(th_env):
+    env, _ = th_env
+    path = paths.config_path(env)
+    path.parent.mkdir(parents=True)
+    path.write_text(_RELAY_EXAMPLE, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("kind", ["ssh", "local"])
+def test_relay_stanza(th_env, run_th, relay_config, kind):
+    env, home = th_env
+    chain = ["cluster-lab", ["login.example.edu", 22, "alice"], ["relay", "campus"]]
+    if kind == "local":
+        if sys.platform != "linux":
+            pytest.skip("a local namespace-mode holder needs a Linux client")
+        text = _RELAY_EXAMPLE.replace(
+            'kind = "ssh"\nssh = "alice@lab.example.edu"', 'kind = "local"'
+        )
+        relay_config.write_text(text, encoding="utf-8")
+        proxy = shlex.join([*_local_command(), *_RELAY_ARGS]).replace("%", "%%")
+    else:
+        chain.append("alice@lab.example.edu")
+        quote = """'"'"'"""
+        proxy = (
+            "ssh -T -o RemoteCommand=none -- alice@lab.example.edu "
+            f"'exec /bin/sh -c {quote}{_LAUNCHER}{quote} "
+            "tunnelholder agent relay --holder lab campus login.example.edu 22'"
+        )
+
+    result = run_th("ssh", "show")
+    assert result.returncode == 0, result.stderr
+    assert (
+        result.stdout.split("\n\n", 1)[1]
+        == f"""\
+Host cluster-lab
+    HostName login.example.edu
+    User "alice"
+    Port 22
+    ProxyCommand {proxy}
+    ForwardAgent no
+    ControlMaster auto
+    ControlPath "{paths.ssh_control_dir(env) / socket_id(chain)}"
+    ControlPersist 12h
+    ServerAliveInterval 60
+    ServerAliveCountMax 10
+"""
+    )
+    rendered = home / "rendered.conf"
+    rendered.write_text(result.stdout, encoding="utf-8")
+    effective = _ssh_options(env, rendered, "cluster-lab")
+    assert effective["proxycommand"] == [proxy]
+    assert effective["proxyjump"] in ([], ["none"])
+
+
+def test_relay_selection_requires_namespace_and_vpn(th_env, relay_config):
+    env, _ = th_env
+    relay_config.write_text(
+        _RELAY_EXAMPLE.replace('routes = ["lab"]', 'routes = ["lab", "office"]')
+        + """
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.edu"
+
+[tunnel.mesh]
+kind = "tailscale"
+
+[destination.directly-reachable]
+host = "public.example.edu"
+routes = ["lab"]
+
+[destination.mesh]
+host = "mesh.example.edu"
+tunnel = "mesh"
+routes = ["lab"]
+""",
+        encoding="utf-8",
+    )
+    aliases = {
+        alias.name: dict(alias.options)
+        for alias in render(load_config(relay_config, env), env)
+    }
+    assert "ProxyCommand" in aliases["cluster-lab"]
+    for name, target in (
+        ("cluster-office", "alice@office.example.edu"),
+        ("directly-reachable-lab", "alice@lab.example.edu"),
+        ("mesh-lab", "alice@lab.example.edu"),
+    ):
+        assert aliases[name]["ProxyJump"] == target
+        assert "ProxyCommand" not in aliases[name]
+
+
+@pytest.mark.parametrize("inner_mode", ["system", "namespace"])
+def test_relay_socket_follows_generated_targets(th_env, relay_config, inner_mode):
+    env, _ = th_env
+    text = (
+        _RELAY_EXAMPLE.replace("alice@lab.example.edu", "gateway-office")
+        + f"""
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.edu"
+vpn_mode = "{inner_mode}"
+
+[tunnel.other]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.gateway]
+host = "gateway.example.edu"
+user = "alice"
+tunnel = "campus"
+routes = ["office"]
+"""
+    )
+    relay_config.write_text(text, encoding="utf-8")
+    before = _socket_paths(load_config(relay_config, env), env)
+    chain = [
+        "cluster-lab",
+        ["login.example.edu", 22, "alice"],
+        ["relay", "campus"],
+        ["gateway.example.edu", 22, "alice"],
+    ]
+    if inner_mode == "namespace":
+        chain.append(["relay", "campus"])
+    chain.append("alice@office.example.edu")
+    assert before["cluster-lab"].name == socket_id(chain)
+    for original, changed, changes_socket in (
+        (
+            'tunnel = "campus"\nroutes = ["lab"]',
+            'tunnel = "other"\nroutes = ["lab"]',
+            True,
+        ),
+        ('ssh = "gateway-office"', 'ssh = "alice@lab.example.edu"', True),
+        ('host = "gateway.example.edu"', 'host = "new-gateway.example.edu"', True),
+        (
+            'tunnel = "campus"\nroutes = ["office"]',
+            'tunnel = "other"\nroutes = ["office"]',
+            inner_mode == "namespace",
+        ),
+    ):
+        relay_config.write_text(text.replace(original, changed), encoding="utf-8")
+        after = _socket_paths(load_config(relay_config, env), env)
+        assert (after["cluster-lab"] != before["cluster-lab"]) == changes_socket
+
+
+@pytest.mark.parametrize("shell", ["/bin/sh", "fish"])
+def test_relay_proxy_shell_argv(th_env, run_th, relay_config, calls, shell):
+    program = shutil.which(shell)
+    if program is None:
+        pytest.skip(f"{shell} is not installed")
+    env, home = th_env
+    target = "alice@lab%example.edu$HOME"
+    relay_config.write_text(
+        _RELAY_EXAMPLE.replace("alice@lab.example.edu", target), encoding="utf-8"
+    )
+    result = run_th("ssh", "show")
+    assert result.returncode == 0, result.stderr
+    rendered = home / "rendered.conf"
+    rendered.write_text(result.stdout, encoding="utf-8")
+    [proxy] = _ssh_options(env, rendered, "cluster-lab")["proxycommand"]
+    assert "'alice@lab%%example.edu$HOME'" in proxy
+    assert proxy.count("%") == 2
+    # OpenSSH collapses each %% before it starts the shell.
+    subprocess.run(
+        [program, "-c", proxy.replace("%%", "%")], env=env, timeout=5, check=False
+    )
+    remote = shlex.join(
+        ["exec", "/bin/sh", "-c", _LAUNCHER, "tunnelholder", *_RELAY_ARGS]
+    )
+    assert calls()[-1]["program"] == "ssh"
+    assert calls()[-1]["args"] == [
+        "-T",
+        "-o",
+        "RemoteCommand=none",
+        "--",
+        target,
+        remote,
+    ]
 
 
 def test_example_golden_and_show(th_env, run_th):

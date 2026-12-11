@@ -3,12 +3,14 @@
 import hashlib
 import json
 import os
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .. import __version__, names, paths
 from ..config import Config
+from ..config.schema import VPN_KINDS
 from ..errors import ConfigError, Problem
 from ..guest import lima_user
 
@@ -32,11 +34,19 @@ class RenderedAlias:
 
 
 @dataclass(frozen=True)
+class _Relay:
+    holder: str
+    tunnel: str
+    target: str | None
+
+
+@dataclass(frozen=True)
 class _Route:
     host: str
     port: int
     user: str | None
     jump: str | None = None
+    relay: _Relay | None = None
 
 
 def socket_id(chain: Sequence[str | Sequence[str | int | None]]) -> str:
@@ -94,6 +104,18 @@ def _route(origin: names.AliasOrigin, config: Config) -> _Route:
     if origin.route != "direct":
         assert origin.route is not None
         holder = config.holders[origin.route]
+        tunnel = destination.tunnel
+        if (
+            holder.vpn_mode == "namespace"
+            and tunnel is not None
+            and config.tunnels[tunnel].kind in VPN_KINDS
+        ):
+            return _Route(
+                destination.host,
+                destination.port,
+                destination.user,
+                relay=_Relay(origin.route, tunnel, holder.ssh),
+            )
         if holder.kind == "lima":
             jump = origin.route
         elif holder.kind == "ssh":
@@ -108,16 +130,41 @@ def _chain(
         alias,
         [route.host, route.port, route.user],
     ]
-    jump = route.jump
-    while jump is not None:
+    while True:
+        jump = route.jump
+        if route.relay is not None:
+            chain.append(["relay", route.relay.tunnel])
+            jump = route.relay.target
+        if jump is None:
+            break
         user, _, host = jump.rpartition("@")
         target = routes.get(host.casefold())
         if target is None:
             chain.append(jump)
             break
         chain.append([target.host, target.port, user or target.user])
-        jump = target.jump
+        route = target
     return chain
+
+
+def _proxy_command(route: _Route, relay: _Relay) -> str:
+    from ..holder.interface import _LAUNCHER, _local_command
+
+    args = [
+        "agent",
+        "relay",
+        "--holder",
+        relay.holder,
+        relay.tunnel,
+        route.host,
+        str(route.port),
+    ]
+    if relay.target is None:
+        command = [*_local_command(), *args]
+    else:
+        remote = shlex.join(["exec", "/bin/sh", "-c", _LAUNCHER, "tunnelholder", *args])
+        command = ["ssh", "-T", "-o", "RemoteCommand=none", "--", relay.target, remote]
+    return shlex.join(command).replace("%", "%%")
 
 
 def _options(
@@ -131,7 +178,9 @@ def _options(
     if route.user is not None:
         options.append(("User", route.user))
     options.append(("Port", str(route.port)))
-    if route.jump is not None:
+    if route.relay is not None:
+        options.append(("ProxyCommand", _proxy_command(route, route.relay)))
+    elif route.jump is not None:
         options.append(("ProxyJump", route.jump))
 
     if alias.origin.kind == "lima":
@@ -187,12 +236,15 @@ def _options(
 def _option_value(keyword: str, value: str) -> str:
     if keyword in _PATH_OPTIONS:
         value = str(Path(value).absolute()).replace("%", "%%")
-    if any(character in value for character in '"\r\n'):
+    forbidden = "\r\n" if keyword == "ProxyCommand" else '"\r\n'
+    if any(character in value for character in forbidden):
+        restriction = (
+            "a line break"
+            if keyword == "ProxyCommand"
+            else "a double quote or a line break"
+        )
         raise ConfigError(
-            Problem(
-                "invalid-ssh-option",
-                f"{keyword} cannot contain a double quote or a line break.",
-            )
+            Problem("invalid-ssh-option", f"{keyword} cannot contain {restriction}.")
         )
     if keyword in _PATH_OPTIONS or keyword in {"IdentityAgent", "User"}:
         value = '"' + value.replace("\\", "\\\\") + '"'

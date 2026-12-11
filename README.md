@@ -35,6 +35,7 @@ With pipx and Python 3.11 or newer on your client, run `pipx install tunnelholde
 
 - [Your Linux desktop runs the VPN itself](https://github.com/flin2/tunnelholder/blob/main/docs/holders.md#linux-workstation-as-its-own-holder).
 - [Your Mac or Linux computer reaches a Linux machine or VM over SSH](https://github.com/flin2/tunnelholder/blob/main/docs/holders.md#existing-linux-holder).
+- [Your Linux holder runs the VPN without root](https://github.com/flin2/tunnelholder/blob/main/docs/holders.md#linux-holder-without-root).
 
 ## Tasks
 

@@ -101,17 +101,29 @@ class VpnObservation:
     entry: dict | None
     routes: dict
     probes: list[dict]
+    holder_mode: str
+    context_available: bool = False
 
     def health(self) -> str:
         if self.entry is None:
             return "down"
-        if self.entry["process"] == "mismatch":
+        process, mode = self.entry["process"], self.entry["mode"]
+        if mode != self.holder_mode:
+            return "other mode" if process == "running" else "down"
+        if process == "mismatch":
             return "mismatch"
-        if self.entry["process"] != "running":
-            return "orphaned interface" if self.entry["interface_present"] else "down"
+        namespace = mode == "namespace"
+        if process != "running":
+            if not namespace and self.entry["interface_present"]:
+                return "orphaned interface"
+            return "down"
         device = self.entry["record"]["interface"]
         healthy = (
             self.entry["interface_present"]
+            and (
+                not namespace
+                or (self.entry["helper"] == "running" and self.context_available)
+            )
             and device not in self.routes["default"]
             and all(route["dev"] == device for route in self.routes["hosts"].values())
             and all(probe["ok"] for probe in self.probes)
@@ -119,14 +131,24 @@ class VpnObservation:
         return "up" if healthy else "degraded"
 
 
-def _show(
-    name: str, holder: str, observation: dict | None, routes: dict, probes: list[dict]
-) -> None:
-    health = VpnObservation(observation, routes, probes).health()
+def _show(name: str, holder: str, observation: VpnObservation) -> None:
+    health = observation.health()
+    if health == "other mode":
+        output.out(
+            f"{name} on {holder}: running in {observation.entry['mode']} mode; "
+            f"run th tunnel down {name} --on {holder}"
+        )
+        return
     if health in {"up", "degraded"}:
-        health += f" via {observation['record']['interface']}"
+        device = observation.entry["record"]["interface"]
+        suffix = (
+            " (namespace)"
+            if health == "up" and observation.entry["mode"] == "namespace"
+            else ""
+        )
+        health += f" via {device}{suffix}"
     output.out(f"{name} on {holder}: {health}")
-    for host, route in routes["hosts"].items():
+    for host, route in observation.routes["hosts"].items():
         label = (
             f"{host} ({route['address']})"
             if route["address"] != host and route["address"]
@@ -134,7 +156,7 @@ def _show(
         )
         device = route["dev"]
         output.out(f"  {label}: {device if device else 'no route'}")
-    for probe in probes:
+    for probe in observation.probes:
         result = "ok" if probe["ok"] else "no response"
         output.out(f"  TCP {probe['host']}:{probe['port']}: {result}")
 
@@ -161,50 +183,110 @@ def observe_vpns(
         )
         for name, tunnel in tunnels.items()
     }
-    payload = {
-        "interface": interface.INTERFACE_VERSION,
-        "sections": ["tunnels", "routes", "probes"],
-        "tunnels": list(tunnels),
-        "hosts": list(
-            dict.fromkeys(host for items in hosts.values() for host in items)
-        ),
-        "probes": list(
-            dict.fromkeys(probe for items in probes.values() for probe in items)
-        ),
-    }
-    code, report = interface.run_session(
-        config,
-        holder,
-        "report",
-        payload=payload,
-        read_only=True,
-        batch=batch,
-        timeout=timeout,
-        env=env,
-    )
+
+    def ask(sections, *, context=None, route_hosts=(), endpoints=()):
+        return interface.run_session(
+            config,
+            holder,
+            "report",
+            payload={
+                "interface": interface.INTERFACE_VERSION,
+                "sections": sections,
+                "context": context,
+                "tunnels": list(tunnels) if context is None else [],
+                "hosts": list(dict.fromkeys(route_hosts)),
+                "probes": list(dict.fromkeys(endpoints)),
+            },
+            read_only=True,
+            batch=batch,
+            timeout=timeout,
+            env=env,
+        )
+
+    spec = config.holders[holder]
+    mode = interface.holder_mode(spec)
+    if mode == "namespace":
+        code, report = ask(["tunnels"])
+    else:
+        code, report = ask(
+            ["tunnels", "routes", "probes"],
+            route_hosts=(host for items in hosts.values() for host in items),
+            endpoints=(probe for items in probes.values() for probe in items),
+        )
+    selected = list(tunnels)
     if code or report is None:
-        return code, None
-    entries = {item["name"]: item for item in report["tunnels"]}
-    return code, {
-        name: VpnObservation(
-            entries.get(name),
+        if not (code and code != 255 and mode == "system" and spec.kind != "lima"):
+            return code, None
+        # The routes section can fail on a holder without the system-mode tools.
+        try:
+            fallback_code, fallback = ask(["tunnels"])
+        except ActionFailed:
+            return code, None
+        if fallback_code or fallback is None:
+            return code, None
+        entries = {
+            item["name"]: item
+            for item in fallback["tunnels"]
+            if item["mode"] == "namespace" and item["process"] == "running"
+        }
+        if not entries:
+            return code, None
+        selected = [name for name in selected if name in entries]
+        report = {}
+    else:
+        entries = {item["name"]: item for item in report["tunnels"]}
+
+    observations = {}
+    for name in selected:
+        entry = entries.get(name)
+        network = report
+        if mode == "namespace":
+            network = {}
+            if entry and entry["mode"] == "namespace" and entry["process"] == "running":
+                status, scoped = ask(
+                    ["routes", "probes"],
+                    context=name,
+                    route_hosts=hosts[name],
+                    endpoints=probes[name],
+                )
+                if not status and scoped is not None:
+                    network = scoped
+                elif status:
+                    code = status if not code or code == 255 else code
+        elif entry and entry["mode"] != mode:
+            network = {}
+        routes = network.get("routes", {"hosts": {}, "default": []})
+        observations[name] = VpnObservation(
+            entry,
             {
                 "hosts": {
-                    host: report["routes"]["hosts"].get(
-                        host, {"address": None, "dev": None}
-                    )
+                    host: routes["hosts"].get(host, {"address": None, "dev": None})
                     for host in hosts[name]
                 },
-                "default": report["routes"]["default"],
+                "default": routes["default"],
             },
             [
                 probe
-                for probe in report["probes"]
+                for probe in network.get("probes", [])
                 if (probe["host"], probe["port"]) in probes[name]
             ],
+            mode,
+            network.get("context", {}).get("available", False),
         )
-        for name in tunnels
-    }
+    return code, observations
+
+
+def _warn_holder_version(ctx: Context, holder: str) -> bool:
+    try:
+        interface.check_hello(ctx.config, holder, env=ctx.env, read_only=True)
+    except interface.HolderVersionMismatch as error:
+        problem = error.problems[0]
+        output.warn(problem.message)
+        output.note(problem.fix)
+        return True
+    except ActionFailed:
+        pass
+    return False
 
 
 def _vpn_status(ctx: Context, tunnels: dict[str, Tunnel]) -> bool:
@@ -216,21 +298,17 @@ def _vpn_status(ctx: Context, tunnels: dict[str, Tunnel]) -> bool:
         except ActionFailed as error:
             output.warn(f"{holder}: {error}")
             continue
-        if code == 255 and config.holders[holder].kind != "local":
-            output.out(f"{holder}: unreachable")
-            observed = True
-        elif code or report is None:
-            output.warn(f"{holder}: could not read tunnel status (exit {code}).")
-        else:
+        if code and code != 255 and _warn_holder_version(ctx, holder):
+            continue
+        if report is not None:
             observed = True
             for name, observation in report.items():
-                _show(
-                    name,
-                    holder,
-                    observation.entry,
-                    observation.routes,
-                    observation.probes,
-                )
+                _show(name, holder, observation)
+        elif code == 255 and config.holders[holder].kind != "local":
+            output.out(f"{holder}: unreachable")
+            observed = True
+        else:
+            output.warn(f"{holder}: could not read tunnel status (exit {code}).")
     return observed
 
 
@@ -257,7 +335,7 @@ def _tailnet_status(ctx: Context, tunnels: list[str]) -> bool:
                 if error.problems[0].code == "holder-unreachable":
                     output.out(f"{name} on {holder}: unreachable")
                     observed = True
-                else:
+                elif not _warn_holder_version(ctx, holder):
                     output.warn(str(error))
                 continue
             tailnet = report["tailnet"]

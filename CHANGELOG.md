@@ -1,3 +1,9 @@
+## 0.2.0 — 2026-12-11
+
+- Run AnyConnect or GlobalProtect without root on a Linux SSH or local holder with `vpn_mode = "namespace"`. Generated SSH aliases use a relay into the VPN's private network namespace.
+- Upgrade every client that uses a holder before updating that holder, because provisioning it from a client still on 0.1.1 reinstalls the older version. Then run `th holder update NAME` for every holder to bring it to interface version 2. Until then, `th tunnel up TUNNEL`, `th tunnel status`, `th status`, `th check` and `th doctor` can report a `holder-version` problem and suggest `th holder provision NAME`.
+- `th config show` now includes `vpn_mode = "system"` for SSH and local holders that use the default.
+
 ## 0.1.1 — 2026-12-10
 
 - Install TunnelHolder from PyPI with `uv tool install tunnelholder` or `pipx install tunnelholder`.

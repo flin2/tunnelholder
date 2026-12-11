@@ -113,6 +113,8 @@ If you installed from PyPI with pipx, run `pipx upgrade tunnelholder` on your cl
 
 If you installed 0.1.0 from the GitHub archive with uv, switch to PyPI on your client with `uv tool install --force tunnelholder` or use `uv tool install --force 'tunnelholder[macos]'` if you installed the extra.
 
+Upgrade every client that uses a holder before updating that holder, because provisioning it from a client still on 0.1.1 reinstalls the older version. Then run `th holder update NAME` on the client for every configured holder. Version 0.2.0 introduces holder interface version 2. Until a holder speaks interface 2, `th tunnel up TUNNEL`, `th tunnel status`, `th status`, `th check` and `th doctor` can report a `holder-version` problem and suggest `th holder provision NAME`. Follow the [holder upgrade steps](holders.md#update-holders-after-a-client-upgrade).
+
 To remove a managed Lima holder, run `th holder delete vm` on the Mac while TunnelHolder is still installed. Read the confirmation prompt before deleting the guest and its pinned host key. Then run `th ssh remove` on your client. If it prints an `Include` line to remove by hand, remove that line from your SSH configuration. Finally, run `uv tool uninstall tunnelholder` or `pipx uninstall tunnelholder`, using the installer you chose.
 
 Removal leaves these on the Mac. Remove each one you no longer need from your Mac terminal:

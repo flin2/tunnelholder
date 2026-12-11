@@ -2,6 +2,10 @@
 
 Run `th status` from the client to see the state of your holders, tunnels and SSH routes. Run `th doctor` when you suspect a missing dependency, and apply each fix on the machine its output names.
 
+## "PATH: configuration file is missing"
+
+A client session with a different absolute `XDG_CONFIG_HOME`, such as a remote desktop session, can look for a different `tunnelholder/config.toml`. Set `TUNNELHOLDER_CONFIG` in that session to the full path of your existing `config.toml`, or link the `tunnelholder` directory under that session's `XDG_CONFIG_HOME` to your usual configuration directory. Run `th config check` on the client to verify the path.
+
 ## VPN start messages
 
 ### "Run this command from a client with a desktop."
@@ -18,7 +22,7 @@ On the client, set a destination to use `tunnel = "campus"` and `routes = ["vm"]
 
 ### "Cannot resolve 'login.example.edu' to IPv4 on the holder."
 
-The holder looks up each routed name before sign-in, so the name must resolve without the VPN. Check the name in the destination's `host` or the tunnel's `extra_hosts`. On the holder, check whether its DNS can resolve that name. Use your configured hostname in the lookup.
+The holder looks up each routed name before sign-in, so the name must resolve without the VPN. Check the name in the destination's `host` or the tunnel's `extra_hosts`. On the holder, check whether it can resolve the configured hostname. For a namespace-mode holder with `getent` installed, use `getent ahostsv4 login.example.edu`. For a holder with `dig`, use the lookup below. Expect at least one IPv4 address.
 
 ```sh
 dig +short login.example.edu A
@@ -26,7 +30,7 @@ dig +short login.example.edu A
 
 If the holder is a Lima guest named `vm`, use `ssh vm` from the Mac to open its shell for this check.
 
-If the name resolves only inside the VPN, use the server's IPv4 address in its place: in the client's configuration, set the destination's `host`, or the `extra_hosts` entry, to that address, which your administrator can give you. The alias, route and port probe then use the address. On the client, run `th config check` and `th ssh install`.
+If the name resolves only inside the VPN, use the server's IPv4 address in its place: in the client's configuration, set the destination's `host`, or the `extra_hosts` entry, to that address, which your administrator can give you. The alias, route and port probe then use the address. On the client, run `th config check`. If you installed the aliases, run `th ssh install` again. If you use a separate file, [render it again](ssh.md#use-aliases-without-installing-them).
 
 Once each routed name resolves on the holder or is an address, retry the VPN start from your client.
 
@@ -38,7 +42,7 @@ Check which VPN owns the interface and host route. On the client, run `th tunnel
 
 If the terminal asks for a password, use the holder account's password. If you finished signing in and then saw the sudo error, the holder's sudo authorization may have expired during login. Retry from the client and complete sign-in within the authorization window. If readiness still fails, run `th doctor` on the client and check any preceding message.
 
-On an existing holder, open a shell under the management account and confirm that sudo can validate that account.
+On an existing holder in system mode, open a shell under the management account and confirm that sudo can validate that account.
 
 ```sh
 sudo -v
@@ -62,7 +66,7 @@ On the client, check that the holder is still reachable with `th holder status v
 
 Read the log at the path in the message on the holder. It is normally `~/.local/state/tunnelholder/tunnels/campus.log`. On the client, run `th doctor` to check the VPN tools. If the holder shell cannot find OpenConnect after installation, check `/usr/sbin/openconnect --version` on the holder. TunnelHolder also checks standard system directories.
 
-If the log shows TLS succeeded but the route script exited, check that `vpn-slice` and `dig` are available on the holder. Once repaired, start the VPN from the client and check the destination route.
+If the log shows TLS succeeded but the route script exited in system mode, check that `vpn-slice` and `dig` are available on the holder. For namespace mode, check [the namespace helper entry](#the-namespace-helper-for-campus-did-not-start-see-log). Once repaired, start the VPN from the client and check the destination route.
 
 ### "Cannot install route for" or "The default route uses tunnel interface"
 
@@ -75,6 +79,74 @@ ip -4 route show default
 ### "has a process identity mismatch", "Could not stop" or "remains without a matching tunnel process"
 
 On the holder, inspect the process, interface or record named in the message before changing anything. On the client, use `th tunnel status campus` to see what TunnelHolder can verify. If replacement reports that the previous tunnel was stopped, check the current state before trying to connect again.
+
+## Namespace-mode VPN and relay
+
+A failed capability test reports `Namespace mode is unavailable on this holder: REASON (DETAIL).` during VPN start, or `HOLDER cannot use namespace mode: REASON (DETAIL).` in `th doctor`. Its problem code is `namespace-unavailable`. Use the reason printed before the detail to choose the fix.
+
+### `userns-denied`
+
+The holder could not create the user and network namespaces or set their user and group mappings, or the capability test timed out. Ask an administrator to allow unprivileged user namespaces (user.max_user_namespaces above 0; on Ubuntu 24.04 or later, kernel.apparmor_restrict_unprivileged_userns=0), or use another holder.
+
+### `tun-missing`
+
+The holder has no `/dev/net/tun`. Ask an administrator to load the tun module so that /dev/net/tun exists, or use another holder.
+
+### `tun-denied`
+
+The holder could not inspect or open `/dev/net/tun`, or could not create a tun device in the test namespace. Ask an administrator to allow /dev/net/tun in user namespaces (mode 0666; on Ubuntu 24.04 or later, kernel.apparmor_restrict_unprivileged_userns=0), or use another holder.
+
+### `unsupported-platform`
+
+The holder is running on a platform other than Linux. Use a Linux holder for vpn_mode = "namespace".
+
+### "The namespace helper for 'campus' did not start. See LOG."
+
+For `helper-timeout`, TunnelHolder waited ten seconds for the helper after confirming OpenConnect was running, then rolled back the start. Check that the holder has OpenConnect 8.20 or newer, which supplies the VPN process ID the helper needs. Read the log at the printed path on the holder. Rerun [the namespace test](holders.md#check-the-holder) there under the account that runs the VPN, then run `th doctor` from the client.
+
+### "Tunnel 'campus' is running in system mode on this holder."
+
+For `tunnel-other-mode`, the running VPN uses a different mode from the holder's current configuration. The message names its running mode. From the client, stop that tunnel on the affected holder. Then reinstall its aliases with `th ssh install` and start it again in the configured mode.
+
+```sh
+th tunnel down campus --on office
+```
+
+### "Tunnel 'campus' is not running on this holder."
+
+The relay found no live tunnel and helper to use, or could not join the helper's namespace. From the client, run `th tunnel status campus` and `th doctor` to check its state and prerequisites. Start the VPN with `th tunnel up campus --on office` once the holder is ready, then retry the alias.
+
+### "Tunnel 'campus' has a process identity mismatch. Inspect PATH."
+
+The relay cannot verify that the recorded process is the tunnel it should use. Inspect the path printed in the message on the holder. Check the tunnel from the client with `th tunnel status campus` before taking action.
+
+### "Tunnel 'campus' runs in system mode on this holder."
+
+The relay alias requires a namespace-mode VPN. If you intended to use namespace mode, run `th tunnel down campus --on office` on the client, then start it again with the holder in namespace mode. If you intended system mode, reinstall the SSH aliases from the current client configuration with `th ssh install`.
+
+### "Host 'login.example.edu' is not carried by tunnel 'campus'."
+
+The relay could not find the host in the running tunnel's host list. On the client, confirm the host is configured for this tunnel and holder. After saving and checking the configuration, replace the tunnel from the client and complete sign-in. Then retry the alias.
+
+```sh
+th tunnel up campus --on office --replace
+```
+
+### "Tunnel 'campus' stopped."
+
+The namespace helper exited during the relay connection. Check `th tunnel status campus` from the client and inspect the tunnel log on the holder. If the holder is ready and the VPN is down, start it again with `th tunnel up campus --on office`, then reconnect.
+
+### "Cannot connect to login.example.edu:22 through tunnel 'campus'."
+
+The relay could not reach the destination port at any IPv4 address recorded for the host when the VPN started. From the client, check `th tunnel status campus` and `th check cluster-office --no-login`. If the host's IPv4 address changed, replace the VPN with `th tunnel up campus --on office --replace` to resolve the name again.
+
+### Invalid relay arguments
+
+The relay rejects invalid holder or tunnel names, a host containing a line break (`HOST must be text without a line break.`), or a port outside the allowed range (`PORT must be an integer from 1 to 65535.`) with `invalid-agent-input`. On the client, run `th config check` and `th ssh check` to find a bad setting or a stale alias. After correcting the configuration, regenerate the alias with `th ssh install`.
+
+### The VPN ends when the starting SSH session closes
+
+If the start appeared to succeed but the tunnel ends with the SSH session that started it, ask the holder administrator whether logind applies `KillUserProcesses=yes` to your account. That policy stops processes in the ending session, including TunnelHolder's VPN. Lingering keeps the user service manager alive, so it does not help the VPN survive. Use a supported holder whose login policy lets the tunnel continue after logout. [logind session cleanup](https://man7.org/linux/man-pages/man5/logind.conf.5.html)
 
 ## Sign-in and VPN connectivity
 
@@ -90,7 +162,7 @@ If you started a standalone helper and it stalls at a keyring, fails to create a
 
 ### GlobalProtect reports a TLS or video-driver error
 
-For an unsafe legacy renegotiation error, see the [GlobalProtect compatibility option](tunnels.md#configure-globalprotect). For an unexpected certificate or hostname, verify the endpoint and its trust chain before trying again. If WebKit reports video-driver errors but renders the window, finish sign-in. If the window stays blank, check the helper and its WebKitGTK dependencies on the Linux client with `th doctor`.
+For an unsafe legacy renegotiation error, set `legacy_tls = true` in the GlobalProtect tunnel's configuration. Avoid `gp-saml-gui --allow-insecure-crypto`, which can cause certificate verification to fail with the helper's SSL context. For an unexpected certificate or hostname, verify the endpoint and its trust chain before trying again. If WebKit reports video-driver errors but renders the window, finish sign-in. If the window stays blank, check the helper and its WebKitGTK dependencies on the Linux client with `th doctor`. [gp-saml-gui certificate verification issue](https://github.com/dlenski/gp-saml-gui/issues/116)
 
 ### "Could not start 'NAME' on 'HOLDER' (exit N)."
 
@@ -98,11 +170,11 @@ TunnelHolder prints this when the holder session ended without a message of its 
 
 ### "Tunnel 'campus' is degraded. No TCP response from"
 
-Check the destination address and port from the holder. The VPN can still carry traffic for other hosts. Use the destination-port steps below to check routing and see whether renewal is needed.
+Check the destination address and port using the steps below. The VPN can still carry traffic for other hosts.
 
 ### The destination port times out
 
-From the client, check `th tunnel status campus`. If the VPN is up but cannot reach a destination, run `th doctor`. Check that the VPN was started with that destination configured and that `dig` is available on the holder. On a Debian-family holder, install it there if needed.
+From the client, check `th tunnel status campus`. If the VPN is up but cannot reach a destination, run `th doctor`. Check that the VPN was started with that destination configured. In namespace mode, use the [relay connectivity check](#cannot-connect-to-loginexampleedu22-through-tunnel-campus) from the client. In system mode, check that `dig` is available on the holder. On a Debian-family system-mode holder, install it there if needed.
 
 ```sh
 sudo apt install bind9-dnsutils
@@ -163,6 +235,10 @@ caffeinate -i ssh -T -S none -o ControlMaster=no -o Compression=no office-vm 'he
 ```
 
 ## SSH authentication and sessions
+
+### Broken pipe after a VPN restart
+
+A shared connection left over from a restarted or replaced VPN may print `mux_client_request_session: read from master failed: Broken pipe` once, then connect normally. To close a shared connection for an installed alias ahead of time, run `th master down cluster-office` on the client before restarting the VPN.
 
 ### "ALIAS: no open shared connection was found."
 

@@ -3,6 +3,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from importlib.resources import files
 from pathlib import Path
@@ -143,6 +144,7 @@ def test_defaults(config_cli):
     assert lima.start_timeout == "90s"
     assert duration_seconds(lima.start_timeout) == 90
     assert lima.ssh is None
+    assert lima.vpn_mode is None
     campus = config.tunnels["campus"]
     assert campus.interface == "th-campus"
     assert campus.extra_hosts == ()
@@ -168,6 +170,108 @@ def test_defaults(config_cli):
         10,
     )
     assert config.ssh.identity_agent is None
+
+
+def test_vpn_mode_defaults_and_show(config_cli):
+    path, env, run = config_cli
+    write_config(
+        path,
+        """
+        default_holder = "office"
+
+        [holder.office]
+        kind = "ssh"
+        ssh = "office.example.org"
+
+        [holder.lab]
+        kind = "local"
+
+        [holder.vm]
+        kind = "lima"
+        """,
+    )
+    config = load_config(path, env)
+    assert (
+        config.holders["office"].vpn_mode == config.holders["lab"].vpn_mode == "system"
+    )
+    result = run("show")
+    assert result.returncode == 0, result.stderr
+    holders = tomllib.loads(result.stdout)["holder"]
+    assert holders["office"]["vpn_mode"] == holders["lab"]["vpn_mode"] == "system"
+    assert "vpn_mode" not in holders["vm"]
+
+
+@pytest.mark.parametrize("mode", ["system", "namespace"])
+def test_ssh_vpn_mode(config_cli, mode):
+    path, env, _ = config_cli
+    write_config(
+        path,
+        f"""
+        [holder.office]
+        kind = "ssh"
+        ssh = "office.example.org"
+        vpn_mode = "{mode}"
+        """,
+    )
+    assert load_config(path, env).holders["office"].vpn_mode == mode
+
+
+@pytest.mark.parametrize(
+    "kind,mode,code",
+    [
+        ("local", "other", "invalid-value"),
+        ("lima", "system", "field-for-kind"),
+    ],
+)
+def test_invalid_vpn_mode(config_cli, kind, mode, code):
+    path, env, _ = config_cli
+    write_config(path, f'[holder.lab]\nkind = "{kind}"\nvpn_mode = "{mode}"\n')
+    with pytest.raises(ConfigError) as failure:
+        load_config(path, env)
+    (problem,) = failure.value.problems
+    assert problem.code == code
+
+
+_LOCAL_NAMESPACE = '[holder.lab]\nkind = "local"\nvpn_mode = "namespace"\n'
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="a local namespace-mode holder needs a Linux client",
+)
+def test_local_namespace_mode_on_linux(config_cli):
+    path, env, run = config_cli
+    write_config(path, _LOCAL_NAMESPACE)
+    assert load_config(path, env).holders["lab"].vpn_mode == "namespace"
+    result = run("check")
+    assert result.returncode == 0, result.stderr
+
+
+def test_local_namespace_mode_rejected_on_darwin(config_cli, monkeypatch):
+    path, env, _ = config_cli
+    write_config(path, _LOCAL_NAMESPACE)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        with pytest.raises(ConfigError) as failure:
+            load_config(path, env)
+    (problem,) = failure.value.problems
+    assert problem.code == "invalid-value"
+    assert problem.message.endswith(
+        'holder.lab.vpn_mode: must be "system" on a client that is not Linux'
+    )
+    assert (
+        problem.fix
+        == 'Set vpn_mode = "system", or use an ssh holder for namespace mode.'
+    )
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs a macOS client")
+def test_config_check_rejects_local_namespace_mode_on_macos(config_cli):
+    path, _, run = config_cli
+    write_config(path, _LOCAL_NAMESPACE)
+    result = run("check")
+    assert result.returncode == 2
+    assert 'must be "system" on a client that is not Linux' in result.stderr
 
 
 def test_reports_fourteen_faults(config_cli):

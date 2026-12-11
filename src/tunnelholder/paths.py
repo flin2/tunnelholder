@@ -80,6 +80,11 @@ def test_enabled(env: Mapping[str, str] = os.environ) -> bool:
     return env.get("TUNNELHOLDER_TEST") == "1"
 
 
+def test_netns_real(env: Mapping[str, str] = os.environ) -> bool:
+    """Return whether tests opted into real network namespaces."""
+    return env.get("TUNNELHOLDER_TEST_NETNS") == "real"
+
+
 def switch_env(env: Mapping[str, str] = os.environ) -> dict[str, str]:
     """Return HOME and the test switch variables, which a child must keep."""
     found = {k: v for k, v in env.items() if k.startswith("TUNNELHOLDER_TEST")}
@@ -153,7 +158,7 @@ def check_test_isolation(env: Mapping[str, str] = os.environ) -> None:
 
 def proc_root(env: Mapping[str, str] = os.environ) -> Path:
     """Return the process directory for the current mode."""
-    if test_enabled(env):
+    if test_enabled(env) and not test_netns_real(env):
         home = _home(env)
         override = env.get("TUNNELHOLDER_TEST_PROC")
         return _inside_home(Path(override) if override else home / "proc", home)

@@ -67,5 +67,6 @@ testpaths = ["tests"]
 addopts = "--strict-markers -ra -p pytester"
 markers = [
     "lima: requires limactl on PATH",
+    "netns: requires Linux user and network namespaces and /dev/net/tun",
     "live: requires an explicit --live option for tests using real services",
 ]

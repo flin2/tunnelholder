@@ -511,7 +511,14 @@ def test_report_routes_every_address(th_env, state, monkeypatch, capsys):
     assert report["hosts"] == {"cluster.example.edu": host}
     running = {"process": "running", "record": {"interface": "camp0"}}
     commands._show(
-        "campus", "local", {**running, "interface_present": True}, report, []
+        "campus",
+        "local",
+        commands.VpnObservation(
+            {**running, "interface_present": True, "mode": "system"},
+            report,
+            [],
+            holder_mode="system",
+        ),
     )
     assert "campus on local: degraded via camp0" in capsys.readouterr().out
 
@@ -657,8 +664,9 @@ def test_status_and_report_are_read_only(setup, run_th, th_env, state, calls):
         holder,
         "report",
         payload={
-            "interface": 1,
+            "interface": 2,
             "sections": ["routes"],
+            "context": None,
             "hosts": [_ADDRESS],
             "probes": [],
             "tunnels": None,

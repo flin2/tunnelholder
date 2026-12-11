@@ -190,6 +190,7 @@ def test_test_switch_variables_are_only_read_in_paths():
     assert found == {
         "paths.py": {
             "TUNNELHOLDER_TEST",
+            "TUNNELHOLDER_TEST_NETNS",
             "TUNNELHOLDER_TEST_PROC",
             "TUNNELHOLDER_TEST_START",
             "TUNNELHOLDER_TEST_WAIT",

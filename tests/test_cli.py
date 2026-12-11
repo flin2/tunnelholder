@@ -37,6 +37,8 @@ DELIVERED: set[str] = {
     "agent ready",
     "agent feed",
     "agent stop",
+    "agent namespace",
+    "agent relay",
     "tunnel up",
     "tunnel down",
     "tunnel status",
@@ -82,6 +84,22 @@ SURFACE = (
     ("agent ready", "ID", "", False, True, "tunnels/handoff"),
     ("agent feed", "ID", "", False, True, "tunnels/handoff"),
     ("agent stop", "NAME KIND", "", False, True, "tunnels/openconnect"),
+    (
+        "agent namespace",
+        "NAME ADDRESS*",
+        "--device DEVICE --ready FILE",
+        False,
+        True,
+        "rootless/namespace",
+    ),
+    (
+        "agent relay",
+        "TUNNEL HOST PORT",
+        "--holder HOLDER",
+        False,
+        True,
+        "rootless/relay",
+    ),
 )
 
 

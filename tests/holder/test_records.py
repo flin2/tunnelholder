@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import shutil
 import stat
@@ -86,6 +87,26 @@ def test_hidden_process_directory(th_env, tunnel, monkeypatch, live, expected):
     monkeypatch.setattr(records, "_open_process", hidden)
     real = {"HOME": str(home), "XDG_STATE_HOME": env["XDG_STATE_HOME"]}
     assert records.match({**record, "pid": pid}, real).state == expected
+
+
+def test_hidden_process_without_signal_permission(
+    th_env, tunnel, namespace_record, monkeypatch
+):
+    env, home = th_env
+    system, _ = tunnel
+    namespace, _ = namespace_record
+
+    def hidden(process):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+
+    def denied(pid, signal):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(records, "_open_process", hidden)
+    monkeypatch.setattr(os, "kill", denied)
+    real = {"HOME": str(home), "XDG_STATE_HOME": env["XDG_STATE_HOME"]}
+    assert records.match(system, real).state == "mismatch"
+    assert records.match(namespace, real) == records.Match("gone")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs")
@@ -247,7 +268,12 @@ def test_round_trip_and_remove(th_env, tunnel):
     assert path == paths.state_dir(env) / "tunnels" / "campus.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert records.read("campus", env) == record
-    assert record["record"] == record["interface_version"] == 1
+    assert record["record"] == record["interface_version"] == 2
+    assert (record["mode"], record["helper"], record["addresses"]) == (
+        "system",
+        None,
+        None,
+    )
     assert record["pid_start"] == "12345"
     assert datetime.fromisoformat(record["started"]).utcoffset() == timedelta(0)
     assert record["requested_by"] == {
@@ -261,6 +287,187 @@ def test_round_trip_and_remove(th_env, tunnel):
     records.remove("campus", env)
     assert records.read("campus", env) is None
     assert list(path.parent.iterdir()) == []
+
+
+def test_v1_record_is_read_listed_and_stopped(th_env, tunnel, run_th, calls):
+    env, _ = th_env
+    record, process = tunnel
+    path = records.write(record, env)
+    legacy = {
+        key: value
+        for key, value in record.items()
+        if key not in {"mode", "helper", "addresses"}
+    }
+    legacy.update(record=1, interface_version=1)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    loaded = records.read("campus", env)
+    assert loaded == {**record, "record": 1, "interface_version": 1}
+    assert records.list(env) == [loaded]
+    assert records.match(loaded, env).state == "running"
+    with pytest.raises(ActionFailed, match="unknown record version"):
+        records.write(loaded, env)
+    assert json.loads(path.read_text(encoding="utf-8")) == legacy
+
+    original = (process / "cmdline").read_bytes()
+    (process / "cmdline").write_bytes(original.replace(b"th-campus\0", b"other\0"))
+    blocked = run_th("agent", "stop", "campus", "anyconnect")
+    assert blocked.returncode == 1 and "process identity mismatch" in blocked.stderr
+    assert all(call["program"] != "sudo" for call in calls())
+    assert path.exists()
+
+    (process / "cmdline").write_bytes(original)
+    stopped = run_th("agent", "stop", "campus", "anyconnect")
+    assert stopped.returncode == 0, stopped.stderr
+    assert records.match(loaded, env).state == "gone"
+    assert not path.exists()
+    assert any(
+        call["args"] == ["-n", "kill", "-INT", str(record["pid"])]
+        for call in calls()
+        if call["program"] == "sudo"
+    )
+
+
+def test_unknown_record_version_is_invalid(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    path = records.write(record, env)
+    path.write_text(json.dumps({**record, "record": 3}), encoding="utf-8")
+    with pytest.raises(ActionFailed, match="unknown record version") as failure:
+        records.read("campus", env)
+    assert failure.value.problems[0].code == "invalid-record"
+    assert records.list(env) == []
+
+
+def _make_namespace_record(record, env, **fields):
+    return records.make_record(
+        {**record["definition"], "hosts": ["lab.example.org"]},
+        pid=record["pid"],
+        executable=Path(record["executable"]).with_name("missing-launcher"),
+        interface=record["interface"],
+        pid_file=Path(record["pid_file"]),
+        log=Path(record["log"]),
+        user="alice",
+        client="lab",
+        mode="namespace",
+        addresses={"lab.example.org": ["192.0.2.2", "192.0.2.1"]},
+        env=env,
+        **fields,
+    )
+
+
+@pytest.fixture
+def namespace_record(th_env, tunnel, state):
+    env, _ = th_env
+    record, process = tunnel
+    pid = int(
+        state.update(lambda data: state.start_process(data, ["helper"], start_time=123))
+    )
+    namespace = _make_namespace_record(
+        record, env, helper={"pid": pid, "pid_start": "123"}
+    )
+    return namespace, process
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (["--script-tun", "--pid-file", "{pid_file}"], "running"),
+        (["--script-tun", "--pid-file={pid_file}"], "running"),
+        (["--pid-file", "{pid_file}"], "mismatch"),
+        (
+            ["--script-tun", "--pid-file={pid_file}", "--pid-file", "{pid_file}"],
+            "mismatch",
+        ),
+        (["--script-tun", "--pid-file=other"], "mismatch"),
+    ],
+)
+def test_namespace_process_options(th_env, namespace_record, options, expected):
+    env, _ = th_env
+    record, process = namespace_record
+    _cmdline(
+        process,
+        record["executable"],
+        *(option.format(pid_file=record["pid_file"]) for option in options),
+    )
+    assert records.match(record, env).state == expected
+
+
+@pytest.mark.parametrize("exe", ["other", "deleted", "unreadable"])
+def test_namespace_executable_identity(th_env, namespace_record, monkeypatch, exe):
+    env, home = th_env
+    record, process = namespace_record
+    _cmdline(
+        process, record["executable"], "--script-tun", "--pid-file", record["pid_file"]
+    )
+    if exe == "unreadable":
+        real_readlink = os.readlink
+
+        def readlink(path, *, dir_fd=None):
+            if path == "exe" and dir_fd is not None:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_readlink(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "readlink", readlink)
+    else:
+        link = process / "exe"
+        link.unlink()
+        link.symlink_to(
+            record["executable"] + " (deleted)"
+            if exe == "deleted"
+            else home / "bin" / "ssh"
+        )
+    assert records.match(record, env).state == (
+        "running" if exe == "deleted" else "mismatch"
+    )
+
+
+def test_namespace_record_round_trip_and_helper_identity(
+    th_env, tunnel, namespace_record
+):
+    env, _ = th_env
+    record, process = namespace_record
+    assert record["executable"] == os.readlink(process / "exe")
+    assert record["mode"] == "namespace"
+    assert record["addresses"] == {"lab.example.org": ["192.0.2.2", "192.0.2.1"]}
+    records.write(record, env)
+    assert records.read("campus", env) == record
+    assert records.helper_state(record, env) == "running"
+    helper_process = paths.proc_root(env) / str(record["helper"]["pid"])
+    _stat(helper_process, "helper", "456")
+    assert records.helper_state(record, env) == "gone"
+    assert records.helper_state(tunnel[0], env) is None
+    _stat(process, "openconnect", "67890")
+    assert records.match(record, env).state == "gone"
+
+
+def test_make_namespace_record_requires_exe_link(th_env, tunnel):
+    env, _ = th_env
+    record, process = tunnel
+    (process / "exe").unlink()
+    with pytest.raises(ActionFailed) as failure:
+        _make_namespace_record(record, env)
+    assert failure.value.problems[0].code == "process-identity"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"mode": "other"},
+        {"mode": "system"},
+        {"helper": None},
+        {"helper": {"pid": True, "pid_start": "123"}},
+        {"helper": {"pid": 42, "pid_start": "start"}},
+        {"addresses": None},
+        {"addresses": {"wrong.example.org": ["192.0.2.1"]}},
+        {"addresses": {"lab.example.org": ["::1"]}},
+    ],
+)
+def test_invalid_namespace_record(th_env, namespace_record, fields):
+    env, _ = th_env
+    record, _ = namespace_record
+    with pytest.raises(ActionFailed) as failure:
+        records.write({**record, **fields}, env)
+    assert failure.value.problems[0].code == "invalid-record"
 
 
 def test_make_record_uses_first_word_of_ssh_connection(th_env, tunnel):

@@ -8,7 +8,7 @@ On the client, create a commented example at the selected path if the file is ab
 th config init
 ```
 
-After editing, run `th config check` to find unknown fields, invalid values, broken references, alias collisions and route loops. Run `th config show` to print the effective configuration with defaults. See the [full example](../examples/config.toml), the [SSH holder example](../examples/ssh-holder.toml), or the [Linux workstation example](../examples/local-holder.toml).
+After editing, run `th config check` to find unknown fields, invalid values, broken references, alias collisions and route loops. Run `th config show` to print the effective configuration with defaults. See the [full example](../examples/config.toml), [SSH holder example](../examples/ssh-holder.toml), [Linux workstation example](../examples/local-holder.toml) or [namespace holder example](../examples/namespace-holder.toml).
 
 ## Fields and defaults
 
@@ -25,6 +25,7 @@ Replace `NAME` with a name that starts with a lower-case letter and uses lower-c
 | `[holder.NAME]` | `network` | `lima` | no | `"user"` | User-mode NAT or `"vz-nat"` on a Mac. |
 | `[holder.NAME]` | `start_timeout` | `lima` | no | `"90s"` | Time budget for lifecycle operations and Tailscale readiness. |
 | `[holder.NAME]` | `ssh` | `ssh` | yes | Unset | SSH alias or `user@host`. For a custom port, set `Port` on an alias in your SSH config and use that alias here. |
+| `[holder.NAME]` | `vpn_mode` | `ssh`, `local` | no | `"system"` | `"system"` installs VPN host routes in the holder's routing table. `"namespace"` runs the VPN without root in a private network namespace on a Linux holder. |
 | `[tunnel.NAME]` | `kind` | All | yes | Unset | `"anyconnect"`, `"globalprotect"` or `"tailscale"`. |
 | `[tunnel.NAME]` | `server` | `anyconnect`, `globalprotect` | yes | Unset | VPN host name. AnyConnect also accepts an HTTPS URL with a group path. |
 | `[tunnel.NAME]` | `user` | `globalprotect` | no | Unset | Expected account. A different login produces a warning. AnyConnect asks for the account in its window. |
@@ -52,6 +53,12 @@ Replace `NAME` with a name that starts with a lower-case letter and uses lower-c
 | `[ssh]` | `identity_agent` | All | no | Unset | SSH agent socket for destinations that name a key. Accepts OpenSSH tokens such as `%i`. |
 
 Use ports from 1 to 65535 and durations of at most 2,147,483,647 seconds. Give `file` an absolute path or one starting with `~/`. SSH targets used as holders take a single alias or `user@host` without a URI scheme, port or comma. A holder is expected to run a tunnel when a destination names that tunnel and includes the holder in `routes`. Each holder can have at most one expected Tailscale tunnel.
+
+## VPN mode
+
+Set `vpn_mode = "namespace"` in the holder's table to use the [Linux holder without root](holders.md#linux-holder-without-root) setup. The setting applies to AnyConnect and GlobalProtect on that holder. Tailscale uses the holder's own network. A Lima holder rejects the field with `field-for-kind`. On a client other than Linux, `th config check` rejects namespace mode on a `local` holder with `invalid-value` and the message `must be "system" on a client that is not Linux`.
+
+VPN destinations through a namespace-mode holder get generated aliases with a `ProxyCommand` that runs the SSH relay. Only SSH through those aliases uses the VPN. An ordinary shell or job on the holder uses the holder's network. The VPN routes to `extra_hosts` also live inside the namespace and are reachable only through the relay. To open SSH to one of them, configure it as a destination and install its alias.
 
 ## Add a destination
 

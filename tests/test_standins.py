@@ -102,7 +102,7 @@ def test_ssh_loopback(th_env, loopback_holder, calls, invoke):
     )
     result = invoke("ssh", "vm", 'exec "$HOME/.local/bin/tunnelholder" agent hello')
     assert result.returncode == 0
-    assert json.loads(result.stdout)["interface"] == 1
+    assert json.loads(result.stdout)["interface"] == 2
     result = invoke("ssh", "vm", "ip -4 route get 192.0.2.1")
     assert result.returncode == 2
     assert calls()[0] == {

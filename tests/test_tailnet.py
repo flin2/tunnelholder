@@ -91,6 +91,19 @@ def _sessions(calls):
     ]
 
 
+def test_refused_lima_request(configure, loopback_holder, th_env, state, run_th):
+    config = configure()
+    loopback_holder("vm")
+    env, _ = th_env
+    command = interface.session_args(config, "vm", "request", env=env)[-1]
+    state.update(lambda data: data["hosts"]["vm"].update({command: {"code": 255}}))
+    result = run_th("tunnel", "up", "tailnet")
+    assert result.returncode == 1
+    assert result.stderr.splitlines() == [
+        "error: The holder refused the tunnel request."
+    ]
+
+
 @pytest.mark.parametrize("backend", ["NeedsLogin", "Stopped"])
 def test_enrollment_on_start_terminal(
     configure, loopback_holder, state, run_th, calls, backend
@@ -357,6 +370,7 @@ def test_report_paths_and_probes(
         payload={
             "interface": interface.INTERFACE_VERSION,
             "sections": ["tailnet", "probes"],
+            "context": None,
             "tunnels": ["tailnet"],
             "hosts": hosts,
             "probes": [[host, 2222] for host in hosts],
@@ -430,6 +444,7 @@ def test_report_machine_names(configure, th_env, loopback_holder, state):
         payload={
             "interface": interface.INTERFACE_VERSION,
             "sections": ["tailnet"],
+            "context": None,
             "tunnels": ["tailnet"],
             "hosts": hosts,
             "probes": [],

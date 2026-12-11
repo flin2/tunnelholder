@@ -24,17 +24,41 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     has_limactl = shutil.which("limactl") is not None
     run_live = config.getoption("--live")
+    netns_items = [item for item in items if item.get_closest_marker("netns")]
+    if netns_items:
+        reason = _netns_skip_reason()
+        if reason:
+            for item in netns_items:
+                item.add_marker(pytest.mark.skip(reason=reason))
 
     for item in items:
         if not has_limactl and item.get_closest_marker("lima") is not None:
             item.add_marker(pytest.mark.skip(reason="limactl is not on PATH"))
         if not run_live and item.get_closest_marker("live") is not None:
             item.add_marker(pytest.mark.skip(reason="pass --live to run live tests"))
+
+
+def _netns_skip_reason():
+    if sys.platform != "linux":
+        return "namespace mode needs Linux"
+
+    from tunnelholder.tunnel.netns import capability
+
+    env = {
+        key: value for key, value in os.environ.items() if key != "TUNNELHOLDER_TEST"
+    }
+    result = capability(env)
+    if not result["available"]:
+        return (
+            f"namespace capability test failed: {result['reason']} ({result['detail']})"
+        )
+    return None
 
 
 @pytest.fixture

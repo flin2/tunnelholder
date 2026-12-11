@@ -1,4 +1,4 @@
-"""Version 1 of the holder protocol and its local and SSH transports."""
+"""The holder protocol and its local and SSH transports."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from ..cli import Context
     from ..config import Config, Holder
 
-INTERFACE_VERSION = 1
+INTERFACE_VERSION = 2
 _MAX_JSON = 1024 * 1024
 _WAIT = 120
 _ID = re.compile(r"[0-9a-f]{24}")
@@ -114,7 +114,9 @@ def _message(*fields: str) -> dict:
     if value.keys() != {"interface", *fields}:
         raise _invalid("The agent message has missing or unrecognized fields.")
     if type(value["interface"]) is not int or value["interface"] != INTERFACE_VERSION:
-        raise _invalid("The agent message must use interface version 1.")
+        raise _invalid(
+            f"The agent message must use interface version {INTERFACE_VERSION}."
+        )
     return value
 
 
@@ -334,14 +336,19 @@ def request(ctx: Context) -> None:
         "problems": [],
     }
     try:
-        body = _message("client", "replace", "tunnel")
+        body = _message("client", "replace", "mode", "tunnel")
         if not isinstance(body["client"], str) or not re.fullmatch(
             r"[a-z0-9-]+", body["client"]
         ):
             raise _invalid("The client must be a normalized short host name.")
         if type(body["replace"]) is not bool:
             raise _invalid("Replace must be a boolean.")
+        mode = body["mode"]
+        if mode not in ("system", "namespace"):
+            raise _invalid('Mode must be "system" or "namespace".')
         _definition(body["tunnel"])
+        if mode == "namespace" and body["tunnel"]["kind"] == "tailscale":
+            raise _invalid('A Tailscale tunnel must use "system" mode.')
         limit = paths.wait_limit(_WAIT, ctx.env)
         with _requests(ctx.env) as directory:
             now = time.time()
@@ -456,6 +463,24 @@ def report_tailnet(hosts: list[str], env: Mapping[str, str]) -> dict | None:
     return tailscale.report_tailnet(hosts, env)
 
 
+def report_namespace(env: Mapping[str, str]) -> dict:
+    from ..tunnel import openconnect
+
+    return openconnect.report_namespace(env)
+
+
+def report_context(
+    context: str,
+    sections: list[str],
+    hosts: list[str],
+    probes: list[list],
+    env: Mapping[str, str],
+) -> dict:
+    from ..tunnel import openconnect
+
+    return openconnect.report_context(context, sections, hosts, probes, env)
+
+
 def program_version(name: str, executable: str, env: Mapping[str, str]) -> str | None:
     """Query one executable with input closed and keep only its version number."""
     flag = {"dig": "-v", "ip": "-V", "ssh": "-V", "tailscale": "version"}.get(
@@ -512,13 +537,14 @@ def report_programs(env: Mapping[str, str]) -> list:
 
 def report(ctx: Context) -> None:
     try:
-        body = _message("sections", "tunnels", "hosts", "probes")
+        body = _message("sections", "context", "tunnels", "hosts", "probes")
         providers = {
             "tunnels": (report_tunnels, (body["tunnels"],)),
             "routes": (report_routes, (body["hosts"],)),
             "probes": (report_probes, (body["probes"],)),
             "tailnet": (report_tailnet, (body["hosts"],)),
             "programs": (report_programs, ()),
+            "namespace": (report_namespace, ()),
         }
         sections = body["sections"]
         if not isinstance(sections, list) or any(
@@ -526,17 +552,29 @@ def report(ctx: Context) -> None:
             for section in sections
         ):
             raise _invalid("Sections must be an array of recognized section names.")
-        if body["tunnels"] is not None:
+        context = body["context"]
+        if context is not None:
+            _check_name("tunnel", context)
+            if set(sections) - {"routes", "probes"}:
+                raise _invalid("A tunnel context allows only routes and probes.")
+            if body["tunnels"] != []:
+                raise _invalid("Tunnels must be an empty array with a tunnel context.")
+        elif body["tunnels"] is not None:
             if not isinstance(body["tunnels"], list):
                 raise _invalid("Tunnels must be an array of tunnel names or null.")
             for name in body["tunnels"]:
                 _check_name("tunnel", name)
         _hosts(body["hosts"])
         _probes(body["probes"])
-        reply = {}
-        for section in dict.fromkeys(sections):
-            provider, args = providers[section]
-            reply[section] = provider(*args, ctx.env)
+        if context is not None:
+            reply = report_context(
+                context, sections, body["hosts"], body["probes"], ctx.env
+            )
+        else:
+            reply = {}
+            for section in dict.fromkeys(sections):
+                provider, args = providers[section]
+                reply[section] = provider(*args, ctx.env)
     except TunnelHolderError:
         _reply({})
         raise
@@ -595,15 +633,29 @@ def build_definition(config: Config, tunnel_name: str, holder_name: str) -> dict
     }
 
 
+def holder_mode(holder: Holder) -> str:
+    """Return the holder's effective VPN mode."""
+    if holder.kind in ("ssh", "local"):
+        return holder.vpn_mode or "system"
+    return "system"
+
+
 def request_payload(
     config: Config, tunnel_name: str, holder_name: str, *, replace: bool
 ) -> dict:
     """Build the whole request message."""
+    tunnel = build_definition(config, tunnel_name, holder_name)
+    mode = (
+        holder_mode(config.holders[holder_name])
+        if tunnel["kind"] in VPN_KINDS
+        else "system"
+    )
     return {
         "interface": INTERFACE_VERSION,
         "client": _client_name(),
         "replace": replace,
-        "tunnel": build_definition(config, tunnel_name, holder_name),
+        "mode": mode,
+        "tunnel": tunnel,
     }
 
 
@@ -612,7 +664,7 @@ def _local_command() -> list[str]:
     loader = __spec__.loader
     if isinstance(loader, zipimport.zipimporter):
         return [sys.executable, os.path.abspath(loader.archive)]
-    return [sys.executable, "-m", "tunnelholder"]
+    return [sys.executable, "-P", "-m", "tunnelholder"]
 
 
 def _effective(settings: str, keyword: str) -> str | None:
@@ -844,7 +896,8 @@ def _check_reply(
             raise HolderVersionMismatch(
                 Problem(
                     "holder-version",
-                    f"Holder {holder_name!r} does not speak interface 1.{reported}",
+                    f"Holder {holder_name!r} does not speak interface "
+                    f"{INTERFACE_VERSION}.{reported}",
                     f"th holder provision {holder_name}",
                 ),
                 package if isinstance(package, str) else None,
@@ -856,7 +909,10 @@ def _check_reply(
     elif verb == "ready":
         valid = reply.get("ready") is (status == 0)
     elif verb == "report" and status == 0:
-        valid = reply.keys() == set(payload["sections"])
+        expected = set(payload["sections"])
+        if payload["context"] is not None:
+            expected.add("context")
+        valid = reply.keys() == expected
     else:
         valid = True
     if not valid:

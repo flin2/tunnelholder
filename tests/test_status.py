@@ -169,7 +169,7 @@ routes = ["vm"]
         "kind": "lima",
         "state": "running",
         "version": __version__,
-        "interface": 1,
+        "interface": 2,
     }
     assert {name: holders[name]["state"] for name in ("lab", "office", "missing")} == {
         "lab": "stopped",
@@ -308,7 +308,7 @@ def test_status_observes_only_hello_on_interface_mismatch(
     holder = loopback_holder("office")
     agent = holder / ".local/bin/tunnelholder"
     agent.write_text(
-        '#!/bin/sh\necho \'{"interface": 2, "version": "0.99"}\'\n',
+        '#!/bin/sh\necho \'{"interface": 1, "version": "0.99"}\'\n',
         encoding="utf-8",
     )
     data = _report(run_th("status", "--json"))
@@ -318,10 +318,58 @@ def test_status_observes_only_hello_on_interface_mismatch(
             "kind": "ssh",
             "state": "mismatch",
             "version": "0.99",
-            "interface": 2,
+            "interface": 1,
         }
     ]
     assert all(not call["args"][-1].endswith("agent report") for call in calls())
+
+
+@pytest.mark.parametrize(
+    "tunnel_config",
+    [
+        'vpn_mode = "namespace"\n[tunnel.campus]\n'
+        'kind = "anyconnect"\nserver = "vpn.example.edu"',
+        '[tunnel.campus]\nkind = "tailscale"',
+    ],
+    ids=["vpn", "tailnet"],
+)
+def test_tunnel_status_asks_hello_when_the_holder_rejects_the_report(
+    th_env, loopback_holder, run_th, calls, tunnel_config
+):
+    env, _ = th_env
+    _write_config(
+        env,
+        """
+[holder.office]
+kind = "ssh"
+ssh = "office"
+"""
+        + tunnel_config,
+    )
+    holder = loopback_holder("office")
+    agent = holder / ".local/bin/tunnelholder"
+    agent.write_text(
+        """#!/bin/sh
+if [ "$2" = "report" ]; then
+    exit 2
+fi
+echo '{"interface": 1, "version": "0.99"}'
+""",
+        encoding="utf-8",
+    )
+    result = run_th("tunnel", "status", "campus")
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    assert "Holder 'office' does not speak interface 2." in result.stderr
+    assert "It reports TunnelHolder 0.99, interface 1." in result.stderr
+    assert "th holder provision office" in result.stderr.splitlines()
+    assert "could not read tunnel status" not in result.stderr
+    sessions = [
+        call["args"]
+        for call in calls()
+        if call["program"] == "ssh" and call["args"][-1].split()[-2:-1] == ["agent"]
+    ]
+    assert [args[-1].split()[-1] for args in sessions] == ["report", "hello"]
+    assert all("ControlMaster=no" in args for args in sessions)
 
 
 def test_status_with_nothing_to_observe_and_invalid_config(th_env, run_th):

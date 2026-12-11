@@ -14,6 +14,7 @@ class Holder:
     network: str | None = None
     start_timeout: str | None = None
     ssh: str | None = None
+    vpn_mode: str | None = None
 
 
 @dataclass(frozen=True)

@@ -154,6 +154,7 @@ def _alias(env: _Env, alias: RenderedAlias) -> str | Problem:
     expected = dict(alias.options)
     host = expected["HostName"]
     jump = expected.get("ProxyJump")
+    command = expected.get("ProxyCommand")
     actual_host = effective.get("hostname", [])
     actual_jump = effective.get("proxyjump", [])
     proxy = effective.get("proxycommand", [])
@@ -162,12 +163,21 @@ def _alias(env: _Env, alias: RenderedAlias) -> str | Problem:
     if (
         [value.casefold() for value in actual_host] == [host.casefold()]
         and actual_jump == ([] if jump is None else [jump])
-        and proxy in ([], ["none"])
+        and (proxy in ([], ["none"]) if command is None else proxy == [command])
     ):
+        if command is not None:
+            return "Host and proxy command match the rendered relay alias."
         return "Host and jump match the rendered alias."
 
     found_host = ", ".join(actual_host) or "none"
     found_jump = ", ".join(actual_jump or proxy) or "none"
+    if command is not None:
+        return Problem(
+            "alias-mismatch",
+            f"{alias.name}: expected host {host!r} and proxy command {command!r}. "
+            f"The effective host is {found_host!r} and proxy is {found_jump!r}.",
+            "th ssh check",
+        )
     return Problem(
         "alias-mismatch",
         f"{alias.name}: expected host {host!r} and jump {jump or 'none'!r}. "
@@ -189,6 +199,7 @@ def _report(
     holder: str,
     sections: list[str],
     *,
+    context: str | None = None,
     tunnels: Iterable[str] = (),
     hosts: Iterable[str] = (),
     probes: Iterable[tuple[str, int]] = (),
@@ -201,6 +212,7 @@ def _report(
             payload={
                 "interface": interface.INTERFACE_VERSION,
                 "sections": sections,
+                "context": context,
                 "tunnels": list(tunnels),
                 "hosts": list(dict.fromkeys(hosts)),
                 "probes": list(dict.fromkeys(probes)),
@@ -218,7 +230,7 @@ def _report(
 
 
 def _tunnel(
-    name: str, holder: str, tailnet: bool, report: dict | Problem
+    name: str, holder: str, tailnet: bool, mode: str, report: dict | Problem
 ) -> str | Problem:
     if isinstance(report, Problem):
         return report
@@ -233,12 +245,22 @@ def _tunnel(
             fix,
         )
     entry = _vpn_entry(report, name)
-    if (
-        entry is not None
-        and entry["process"] == "running"
-        and entry["interface_present"]
-    ):
-        return f"Running on {entry['record']['interface']}."
+    if entry is not None and entry["process"] == "running":
+        if entry["mode"] != mode:
+            return Problem(
+                "tunnel-other-mode",
+                f"Tunnel {name!r} is running in {entry['mode']} mode on this holder.",
+                f"th tunnel down {name} --on {holder}",
+            )
+        if entry["interface_present"] and (
+            mode != "namespace" or entry["helper"] == "running"
+        ):
+            return f"Running on {entry['record']['interface']}."
+    return _tunnel_down(name, holder)
+
+
+def _tunnel_down(name: str, holder: str) -> Problem:
+    fix = f"th tunnel up {name} --on {holder}"
     return Problem("tunnel-down", f"{name} on {holder} is down.", fix)
 
 
@@ -394,6 +416,18 @@ def inspect(
     keys = dict.fromkeys(
         route.destination.key for route in routes if route.destination.key is not None
     )
+    modes = {
+        holder: interface.holder_mode(config.holders[holder]) for holder in holders
+    }
+    vpn_contexts = {
+        (route.holder, route.destination.tunnel)
+        for route in vpn_routes
+        if modes[route.holder] == "namespace"
+    }
+
+    def context_for(route: _Route) -> str | None:
+        tunnel = route.destination.tunnel
+        return tunnel if (route.holder, tunnel) in vpn_contexts else None
 
     @cache
     def tunnel_report(holder: str) -> dict | Problem:
@@ -406,7 +440,29 @@ def inspect(
         return _report(config, env, holder, sections, tunnels=tunnels)
 
     @cache
-    def route_report(holder: str) -> dict | Problem:
+    def namespace_report(holder: str, tunnel: str) -> dict | Problem:
+        selected = [
+            route
+            for route in vpn_routes
+            if route.holder == holder and route.destination.tunnel == tunnel
+        ]
+        report = _report(
+            config,
+            env,
+            holder,
+            ["routes", "probes"],
+            context=tunnel,
+            hosts=(route.destination.host for route in selected),
+            probes=(route.endpoint for route in selected),
+        )
+        if isinstance(report, dict) and not report["context"]["available"]:
+            return _tunnel_down(tunnel, holder)
+        return report
+
+    @cache
+    def route_report(holder: str, context: str | None) -> dict | Problem:
+        if context is not None:
+            return namespace_report(holder, context)
         return _report(
             config,
             env,
@@ -416,27 +472,36 @@ def inspect(
         )
 
     @cache
-    def probe_report(holder: str | None) -> dict | Problem:
-        endpoints = dict.fromkeys(r.endpoint for r in routes if r.holder == holder)
+    def probe_report(holder: str | None, context: str | None) -> dict | Problem:
+        if context is not None:
+            return namespace_report(holder, context)
+        endpoints = dict.fromkeys(
+            r.endpoint for r in routes if r.holder == holder and context_for(r) is None
+        )
         if holder is None:
             return {"probes": interface.report_probes(list(endpoints), env)}
         return _report(config, env, holder, ["probes"], probes=endpoints)
 
     def check_tunnel(name: str, holder: str) -> str | Problem:
         tailnet = config.tunnels[name].kind == "tailscale"
-        return _tunnel(name, holder, tailnet, tunnel_report(holder))
+        return _tunnel(name, holder, tailnet, modes[holder], tunnel_report(holder))
 
     def check_route(route: _Route) -> str | Problem:
         report = tunnel_report(route.holder)
         entry = _vpn_entry(report, route.destination.tunnel)
-        return _routing(route, entry["record"], route_report(route.holder))
+        return _routing(
+            route, entry["record"], route_report(route.holder, context_for(route))
+        )
 
     def check_default(name: str, holder: str) -> str | Problem:
         entry = _vpn_entry(tunnel_report(holder), name)
-        return _default_route(name, holder, entry["record"], route_report(holder))
+        context = name if modes[holder] == "namespace" else None
+        return _default_route(
+            name, holder, entry["record"], route_report(holder, context)
+        )
 
     def check_probe(route: _Route) -> str | Problem:
-        return _probe(route, probe_report(route.holder))
+        return _probe(route, probe_report(route.holder, context_for(route)))
 
     checks = _Checks()
     checks.group("aliases", ((a.name, partial(_alias, env, a)) for a in aliases))

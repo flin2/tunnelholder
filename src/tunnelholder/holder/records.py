@@ -9,6 +9,7 @@ import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from ipaddress import AddressValueError, IPv4Address
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal, TypedDict
@@ -24,9 +25,14 @@ class Requester(TypedDict):
     ssh_client: str | None
 
 
+class HelperIdentity(TypedDict):
+    pid: int
+    pid_start: str
+
+
 class TunnelRecord(TypedDict):
-    record: Literal[1]
-    interface_version: Literal[1]
+    record: Literal[1, 2]
+    interface_version: Literal[1, 2]
     name: str
     definition: dict[str, Any]
     pid: int
@@ -37,6 +43,12 @@ class TunnelRecord(TypedDict):
     log: str
     started: str
     requested_by: Requester
+    mode: Literal["system", "namespace"]
+    helper: HelperIdentity | None
+    addresses: dict[str, builtins.list[str]] | None
+
+
+_SYSTEM_FIELDS = {"mode": "system", "helper": None, "addresses": None}
 
 
 @dataclass(frozen=True)
@@ -79,11 +91,11 @@ def _io_error(path: Path, error: OSError) -> ActionFailed:
     )
 
 
-def _check_record(value: object, path: Path) -> None:
+def _check_record(value: object, path: Path, *, version: int = 2) -> None:
     if not isinstance(value, dict) or value.keys() != TunnelRecord.__required_keys__:
         raise _invalid(path, "unexpected fields")
     for key in ("record", "interface_version"):
-        if type(value[key]) is not int or value[key] != 1:
+        if type(value[key]) is not int or value[key] != version:
             raise _invalid(path, f"unknown {key} version")
     for key in (
         "name",
@@ -120,6 +132,47 @@ def _check_record(value: object, path: Path) -> None:
         or not isinstance(requester["ssh_client"], (str, type(None)))
     ):
         raise _invalid(path, "invalid requester")
+    mode = value["mode"]
+    if mode == "namespace":
+        _check_namespace_fields(value, path)
+    elif (
+        mode != "system"
+        or value["helper"] is not None
+        or value["addresses"] is not None
+    ):
+        raise _invalid(path, "invalid mode, helper or addresses")
+
+
+def _check_namespace_fields(value: dict, path: Path) -> None:
+    helper = value["helper"]
+    if (
+        not isinstance(helper, dict)
+        or helper.keys() != HelperIdentity.__required_keys__
+        or type(helper["pid"]) is not int
+        or helper["pid"] <= 0
+        or not isinstance(helper["pid_start"], str)
+        or not re.fullmatch(r"[0-9]+", helper["pid_start"])
+    ):
+        raise _invalid(path, "invalid helper")
+    addresses = value["addresses"]
+    hosts = value["definition"].get("hosts")
+    if (
+        not isinstance(addresses, dict)
+        or not isinstance(hosts, builtins.list)
+        or any(not isinstance(host, str) for host in hosts)
+        or addresses.keys() != set(hosts)
+    ):
+        raise _invalid(path, "invalid addresses")
+    for resolved in addresses.values():
+        if not isinstance(resolved, builtins.list) or any(
+            not isinstance(address, str) for address in resolved
+        ):
+            raise _invalid(path, "invalid addresses")
+        try:
+            for address in resolved:
+                IPv4Address(address)
+        except AddressValueError as error:
+            raise _invalid(path, "invalid IPv4 address") from error
 
 
 def _require_regular_file(path: Path, info: os.stat_result) -> None:
@@ -149,7 +202,17 @@ def _read(path: Path) -> TunnelRecord | None:
         raise _io_error(path, error) from error
     except (ValueError, RecursionError) as error:
         raise _invalid(path, "invalid JSON") from error
-    _check_record(value, path)
+    if (
+        isinstance(value, dict)
+        and type(value.get("record")) is int
+        and value["record"] == 1
+    ):
+        if value.keys() != TunnelRecord.__required_keys__ - _SYSTEM_FIELDS.keys():
+            raise _invalid(path, "unexpected fields")
+        value.update(_SYSTEM_FIELDS)
+        _check_record(value, path, version=1)
+    else:
+        _check_record(value, path)
     return value
 
 
@@ -264,17 +327,23 @@ def make_record(
     log: Path,
     user: str,
     client: str,
+    mode: Literal["system", "namespace"] = "system",
+    helper: HelperIdentity | None = None,
+    addresses: dict[str, builtins.list[str]] | None = None,
     env: Mapping[str, str] = os.environ,
 ) -> TunnelRecord:
-    """Build a version 1 record from the sent definition and observed process."""
+    """Build a version 2 record from the sent definition and observed process."""
     if type(pid) is not int or pid <= 0:
         raise ActionFailed(Problem("process-id", "Expected a positive process ID."))
     process = paths.proc_root(env) / str(pid)
     try:
-        executable = executable.resolve(strict=True)
         fd = _open_process(process)
         try:
             pid_start = _start_time(fd)
+            if mode == "namespace":
+                executable_path = os.readlink("exe", dir_fd=fd)
+            else:
+                executable_path = str(executable.resolve(strict=True))
         finally:
             os.close(fd)
     except (OSError, ValueError, RuntimeError) as error:
@@ -285,13 +354,13 @@ def make_record(
         ) from error
     connection = env.get("SSH_CONNECTION", "").split(maxsplit=1)
     return {
-        "record": 1,
-        "interface_version": 1,
+        "record": 2,
+        "interface_version": 2,
         "name": definition["name"],
         "definition": definition,
         "pid": pid,
         "pid_start": pid_start,
-        "executable": str(executable),
+        "executable": executable_path,
         "interface": interface,
         "pid_file": str(pid_file),
         "log": str(log),
@@ -301,6 +370,9 @@ def make_record(
             "client": client,
             "ssh_client": connection[0] if connection else None,
         },
+        "mode": mode,
+        "helper": helper,
+        "addresses": addresses,
     }
 
 
@@ -318,6 +390,15 @@ def _option_matches(argv: builtins.list[str], flag: str, expected: str) -> bool:
 def _identity_matches(fd: int, process: Path, record: TunnelRecord) -> bool:
     cmdline = _read_process(fd, "cmdline")
     argv = os.fsdecode(cmdline).removesuffix("\0").split("\0")
+    args = argv[1:]
+    if not _option_matches(args, "--pid-file", record["pid_file"]):
+        return False
+    if record["mode"] == "namespace":
+        target = os.readlink("exe", dir_fd=fd)
+        return target in (
+            record["executable"],
+            record["executable"] + " (deleted)",
+        ) and ("--script-tun" in args)
     try:
         target = os.readlink("exe", dir_fd=fd)
     except PermissionError:
@@ -331,10 +412,8 @@ def _identity_matches(fd: int, process: Path, record: TunnelRecord) -> bool:
         executable_matches = target == record["executable"] + " (deleted)" or (
             str((process / target).resolve(strict=True)) == record["executable"]
         )
-    return (
-        executable_matches
-        and _option_matches(argv[1:], "--interface", record["interface"])
-        and _option_matches(argv[1:], "--pid-file", record["pid_file"])
+    return executable_matches and _option_matches(
+        args, "--interface", record["interface"]
     )
 
 
@@ -357,8 +436,10 @@ def match(record: TunnelRecord, env: Mapping[str, str] = os.environ) -> Match:
             os.kill(pid, 0)
         except ProcessLookupError:
             return Match("gone")
-        except OSError:
-            pass
+        except OSError as error:
+            # Namespace OpenConnect runs as the holder user and is visible to them.
+            if error.errno == errno.EPERM and record["mode"] == "namespace":
+                return Match("gone")
         return mismatch
     except OSError:
         return mismatch
@@ -387,3 +468,23 @@ def match(record: TunnelRecord, env: Mapping[str, str] = os.environ) -> Match:
         return mismatch
     finally:
         os.close(fd)
+
+
+def helper_state(
+    record: TunnelRecord, env: Mapping[str, str] = os.environ
+) -> Literal["running", "gone"] | None:
+    """Check the helper's process ID and start time."""
+    if record["mode"] == "system":
+        return None
+    helper = record["helper"]
+    if helper is None:
+        return "gone"
+    process = paths.proc_root(env) / str(helper["pid"])
+    try:
+        fd = _open_process(process)
+        try:
+            return "running" if _start_time(fd) == helper["pid_start"] else "gone"
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return "gone"

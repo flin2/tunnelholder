@@ -1,0 +1,14 @@
+# An existing Linux holder that runs a VPN without root.
+[holder.office]
+kind = "ssh"
+ssh = "alice@office.example.edu"
+vpn_mode = "namespace"
+
+[tunnel.campus]
+kind = "anyconnect"
+server = "vpn.example.edu"
+
+[destination.cluster]
+host = "login.example.edu"
+user = "alice"
+tunnel = "campus"

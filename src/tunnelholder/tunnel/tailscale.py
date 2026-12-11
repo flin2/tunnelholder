@@ -251,6 +251,7 @@ def observe(
     payload = {
         "interface": interface.INTERFACE_VERSION,
         "sections": ["probes", "tailnet"],
+        "context": None,
         "tunnels": [name],
         "hosts": definition["hosts"],
         "probes": definition["probes"],
@@ -309,7 +310,7 @@ def client_start(
         config, holder, "request", payload=payload, env=env
     )
     if code or reply is None:
-        raise handoff._refused_request(reply or {})
+        raise handoff._refused_request(reply or {}, name, holder)
     start_timeout = duration_seconds(target.start_timeout)
     return handoff.run_terminal_session(
         config,

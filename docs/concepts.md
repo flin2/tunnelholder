@@ -22,7 +22,7 @@ If `[destination.cluster]` has `routes = ["direct", "vm", "office"]`, SSH gets t
 | `cluster-vm` | The client jumps through the Lima holder `vm`. |
 | `cluster-office` | The client jumps through the SSH target configured for the holder `office`. |
 
-An SSH holder can itself be reached through another holder. In the [full example](../examples/config.toml), `office` uses `ssh = "office-vm"`. That alias reaches the `office` destination through `vm` over the tailnet. `cluster-office` therefore crosses `vm` and `office` before reaching `cluster` on the campus VPN. `ProxyJump` forwards the TCP stream. The client authenticates to the destination end to end and keeps its private key. When the holder is the client itself, `cluster-office` opens SSH directly using the Linux client's own routing table.
+An SSH holder can itself be reached through another holder. In the [full example](../examples/config.toml), `office` uses `ssh = "office-vm"`. That alias reaches the `office` destination through `vm` over the tailnet. `cluster-office` therefore crosses `vm` and `office` before reaching `cluster` on the campus VPN. `ProxyJump` forwards the TCP stream. The client authenticates to the destination end to end and keeps its private key. With a system-mode local holder, `cluster-office` uses the Linux client's own routing table. With a namespace-mode holder, a VPN alias uses `ProxyCommand` to start a relay inside the tunnel's private network namespace. [VPN mode](configuration.md#vpn-mode)
 
 ## What runs side by side
 
