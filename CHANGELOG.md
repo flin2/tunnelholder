@@ -1,3 +1,7 @@
+## 0.2.1 — 2026-12-11
+
+- Documentation only. The README explains how TunnelHolder reaches several networks, runs a VPN without root, and handles routing and credentials. The SSH guide shows how to use a route from other programs through a SOCKS proxy.
+
 ## 0.2.0 — 2026-12-11
 
 - Run AnyConnect or GlobalProtect without root on a Linux SSH or local holder with `vpn_mode = "namespace"`. Generated SSH aliases use a relay into the VPN's private network namespace.

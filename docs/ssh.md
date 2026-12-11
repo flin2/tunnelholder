@@ -78,6 +78,38 @@ Run `th master down cluster-vm` when you're ready to close the connection. This 
 
 Each generated route has its own control socket, which OpenSSH uses to share the connection, under `~/.ssh/tunnelholder/cm/`. The name depends on the alias, server, port, user and jump chain. A changed generated endpoint or jump chain gets a new socket. For a jump alias from your own SSH config, only the alias enters that calculation. Close affected connections before changing what an external alias reaches. `th config check` rejects socket paths that would exceed the system's length limit.
 
+## Let other programs use a route
+
+On the client, start a SOCKS proxy that listens only on loopback. Replace `ALIAS` with a generated destination alias you can already connect to. The destination's SSH server must allow local TCP forwarding (`AllowTcpForwarding local` or `yes`). Aliases that use a namespace-mode relay work the same way.
+
+```sh
+ssh -N -D 127.0.0.1:1080 -S none -o ExitOnForwardFailure=yes ALIAS
+```
+
+SSH may ask you to authenticate. Once connected, it stays in the foreground without opening a remote shell. Leave that terminal open while you use the proxy.
+
+In a second terminal on the client, check the proxy against a public HTTPS page.
+
+```sh
+curl --noproxy "" --proxy socks5h://127.0.0.1:1080 https://example.com/
+```
+
+Expect to see the page's HTML if the destination machine can reach the site. The traffic leaves from that machine, and `socks5h` has it resolve the site's hostname.
+
+On the client, replace `PROGRAM` with a program that supports `ALL_PROXY` and the `socks5h` proxy scheme.
+
+```sh
+ALL_PROXY=socks5h://127.0.0.1:1080 PROGRAM
+```
+
+Many desktop apps ignore proxy variables, so if your app has a SOCKS proxy setting, set its host to `127.0.0.1` and port to `1080`. For a Mac app built on Chromium or Electron, quit the app first so a running copy cannot keep its old settings, then run this command with the app's name in place of `APP`.
+
+```sh
+open -na "APP" --args --proxy-server=socks5://127.0.0.1:1080
+```
+
+Expect requests that honor the proxy setting to leave from the same destination. Other programs on the client keep using the usual network. To keep the proxy available, manage the SSH process yourself with a service manager or restart it after sleep if it disconnects.
+
 ## Test the route and login
 
 On the client, run `th check cluster-vm` to test that route and its login. Use `th check cluster-vm --no-login` to skip the final login tests.
