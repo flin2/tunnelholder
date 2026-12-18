@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from zipfile import ZipFile, ZipInfo
 
 from .. import __version__, paths, run
-from ..config.schema import VPN_KINDS
+from ..config.schema import OPENCONNECT_KINDS, VPN_KINDS
 from ..errors import ActionFailed, Problem
 from .interface import HolderVersionMismatch, check_hello, ssh_options
 
@@ -31,6 +31,41 @@ if TYPE_CHECKING:
 # each (180 s), and checking and copying the binaries a 60-second margin: 2421 s.
 UPDATER_TIMEOUT = 3 * (4 * 180 + 1 + 2 + 4) + 3 * 60 + 60
 _UPDATER = "/usr/local/sbin/tunnelholder-tailscale-update"
+_CHRONY_PROVISION = "sudo -n /bin/sh -eu -s"
+
+_TUN_MODULES = "/etc/modules-load.d/tunnelholder-tun.conf"
+_TUN_UNUSABLE = 42
+_TUN_PROBE = shlex.join(
+    [
+        "python3",
+        "-I",
+        "-c",
+        f"""\
+import os, stat, sys
+
+path = "/dev/net/tun"
+try:
+    info = os.stat(path)
+    if not stat.S_ISCHR(info.st_mode) or info.st_rdev != os.makedev(10, 200):
+        sys.exit({_TUN_UNUSABLE})
+    os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+except OSError:
+    sys.exit({_TUN_UNUSABLE})
+""",
+    ]
+)
+# The Alpine modules service reads /etc/modules-load.d at boot.
+_TUN_ENABLE = " ".join(
+    (
+        "set -eu;",
+        f"probe_tun() {{ {_TUN_PROBE}; }};",
+        "sudo -n rc-update add modules boot;",
+        "probe_tun || {",
+        f'code=$?; [ "$code" -eq {_TUN_UNUSABLE} ] || exit "$code";',
+        "sudo -n modprobe tun; probe_tun;",
+        "}",
+    )
+)
 
 _MAIN = "from tunnelholder.cli import main\nraise SystemExit(main())\n"
 _INTERPRETER = b"#!/usr/bin/env python3\n"
@@ -144,6 +179,10 @@ def _file_install(target: str, mode: str) -> str:
     )
 
 
+# Supply the boot entry in the guest shell so an SSH EOF cannot empty it.
+_TUN_INSTALL = "{ " + _file_install(_TUN_MODULES, "644") + "; } <<'EOF'\ntun\nEOF"
+
+
 def _add_resources(archive: ZipFile, directory: Traversable, prefix: str) -> None:
     for entry in sorted(directory.iterdir(), key=lambda item: item.name):
         if entry.name in {"__pycache__", "_archive", "archive", "_dev", "dev"}:
@@ -200,6 +239,64 @@ def _require_success(result: CompletedProcess, name: str, action: str) -> None:
         raise ActionFailed(
             Problem("holder-provision", f"{message} {detail}" if detail else message)
         )
+
+
+def _tun_problem(name: str, fix: str) -> Problem:
+    return Problem(
+        "holder-tun",
+        f"Lima holder {name!r} has no usable /dev/net/tun for VPNs.",
+        fix,
+    )
+
+
+def require_lima_tun(
+    config: Config, name: str, env: Mapping[str, str], *, no_input: bool
+) -> None:
+    """Verify the guest can open its TUN device before collecting VPN credentials."""
+    target, options = ssh_options(
+        config, name, read_only=True, batch=True, no_input=no_input, env=env
+    )
+    # A shared master could request confirmation on its own terminal.
+    result = _remote(target, ["-S", "none", *options], _TUN_PROBE, env, timeout=20)
+    if result.returncode == _TUN_UNUSABLE:
+        fix = f"Run th holder provision {name} on the client."
+        if not any(
+            config.tunnels[tunnel].kind in VPN_KINDS
+            for tunnel in config.tunnels_expected_on(name)
+        ):
+            fix = (
+                "First configure a destination with the VPN's tunnel name and "
+                f"{name!r} in its routes. {fix}"
+            )
+        raise ActionFailed(_tun_problem(name, fix))
+    if result.returncode:
+        detail = (
+            "Management SSH failed"
+            if result.returncode == 255
+            else f"The guest probe exited with code {result.returncode}"
+        )
+        raise ActionFailed(
+            Problem(
+                "holder-tun-check",
+                f"Could not check /dev/net/tun on Lima holder {name!r}. {detail}.",
+                f"Check the holder with th holder status {name}.",
+            )
+        )
+
+
+def _prepare_lima_tun(
+    name: str, target: str, options: list[str], env: Mapping[str, str]
+) -> None:
+    result = _remote(target, options, _TUN_INSTALL, env)
+    _require_success(result, name, f"install {_TUN_MODULES}")
+    result = _remote(target, options, _TUN_ENABLE, env)
+    if result.returncode == _TUN_UNUSABLE:
+        fix = (
+            "Check that the guest kernel supports TUN and the guest user can open "
+            f"/dev/net/tun, then run th holder provision {name} again."
+        )
+        raise ActionFailed(_tun_problem(name, fix))
+    _require_success(result, name, "prepare /dev/net/tun")
 
 
 def _python_first_line(result: CompletedProcess, name: str) -> bytes:
@@ -277,17 +374,40 @@ def provision_holder(config: Config, name: str, env: Mapping[str, str]) -> None:
             ) from error
 
         if holder.kind == "lima":
-            if any(
-                config.tunnels[tunnel].kind in VPN_KINDS
+            guest = files("tunnelholder.guest")
+            chrony = guest.joinpath("chrony.sh").read_bytes()
+            result = _remote(target, options, _CHRONY_PROVISION, env, chrony)
+            _require_success(result, name, "configure chrony")
+            kinds = {
+                config.tunnels[tunnel].kind
                 for tunnel in config.tunnels_expected_on(name)
-            ):
-                command = "sudo -n apk add openconnect vpn-slice bind-tools"
-                result = _remote(target, options, command, env)
+            }
+            packages = []
+            if kinds.intersection(OPENCONNECT_KINDS):
+                packages.extend(("openconnect", "vpn-slice", "bind-tools"))
+            if "openvpn" in kinds:
+                packages.append("openvpn")
+            if packages:
+                result = _remote(
+                    target, options, "sudo -n apk add " + " ".join(packages), env
+                )
                 _require_success(result, name, "install VPN packages")
-            rules = files("tunnelholder.guest").joinpath("firewall.nft").read_bytes()
+                _prepare_lima_tun(name, target, options, env)
+            rules = guest.joinpath("firewall.nft").read_bytes()
             result = _remote(target, options, _FIREWALL_INSTALL, env, rules)
             _require_success(result, name, "install the firewall")
             _install_tailscale(config, name, target, options, env)
+            if holder.network == "vz-nat":
+                # The operator enables the service after adding a bridge.
+                for resource, path in (
+                    ("bridge.py", "/usr/local/sbin/tunnelholder-bridge"),
+                    ("bridge.openrc", "/etc/init.d/tunnelholder-bridge"),
+                ):
+                    content = guest.joinpath(resource).read_bytes()
+                    result = _remote(
+                        target, options, _file_install(path, "755"), env, content
+                    )
+                    _require_success(result, name, f"install {path}")
 
         install = _LIMA_INSTALL if holder.kind == "lima" else _SSH_INSTALL
         result = _remote(target, options, install, env, data)

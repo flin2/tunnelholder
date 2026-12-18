@@ -73,23 +73,43 @@ def _limactl(env: Mapping[str, str]) -> str:
 
 
 def instance_state(name: str, env: Mapping[str, str] = os.environ) -> str | None:
-    """Read the Lima state, returning None for an empty or failed listing."""
-    return _read_state(name, _limactl(env), env)
+    """Read the Lima state, returning None only for an absent instance."""
+    return _read_state(name, _limactl(env), env, verify_absence=True)
 
 
-def _read_state(name: str, program: str, env: Mapping[str, str]) -> str | None:
+def report_state(name: str, env: Mapping[str, str]) -> str:
+    """Classify a Lima holder before requesting a status report over SSH."""
+    state = instance_state(name, env)
+    if state is None:
+        return "missing"
+    if state not in {"Running", "Stopped"}:
+        raise ActionFailed(instance_state_problem(name, state))
+    return state.lower()
+
+
+def _read_state(
+    name: str, program: str, env: Mapping[str, str], *, verify_absence: bool = False
+) -> str | None:
+    instance = f"th-{name}"
     try:
         reply = run(
-            [program, "list", "--format", "{{.Status}}", f"th-{name}"],
+            [program, "list", "--format", "{{.Status}}", instance],
             timeout=_INSPECT_TIMEOUT,
             env=env,
             check=False,
         )
+        if reply.returncode == 0:
+            return reply.stdout.strip() or None
+        # Lima also exits 1 for an unmatched name. Confirm absence by name alone.
+        if verify_absence and reply.returncode == 1 and not reply.stdout.strip():
+            names = run([program, "list", "--quiet"], timeout=_INSPECT_TIMEOUT, env=env)
+            if instance not in names.stdout.splitlines():
+                return None
     except ActionFailed:
-        return None
-    if reply.returncode != 0:
-        return None
-    return reply.stdout.strip() or None
+        pass
+    if verify_absence:
+        raise ActionFailed(instance_state_problem(name, None))
+    return None
 
 
 def _action(argv: list, timeout: float, env: Mapping[str, str]) -> CompletedProcess:
@@ -307,14 +327,12 @@ def start_instance(
         )
     wait_for_running(config, name, env, deadline=deadline)
     _wait_for_tailnet(config, name, env, deadline)
-    output.out(f"{name}: Running, management SSH reachable.")
 
 
 def stop_instance(config: Config, name: str, env: Mapping[str, str]) -> None:
     program = _limactl(env)
     if _action_state(name, env, program) == "Running":
         _stop(name, program, env, _start_timeout(config, name))
-    output.out(f"{name}: Stopped.")
 
 
 def _write_private(path: Path, content: bytes) -> None:

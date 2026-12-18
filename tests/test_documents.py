@@ -9,6 +9,14 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from test_action_output import ACTION_FIELDS
+from test_report_output import (
+    _DATA_FIELDS,
+    _ENVELOPE_FIELDS,
+    _PROBLEM_CODES,
+    _PROBLEM_FIELDS,
+    _PROGRAM_FIELDS,
+)
 
 from tunnelholder import cli, paths
 from tunnelholder.config.schema import FIELDS, ComputedDefault
@@ -56,6 +64,13 @@ def _document_commands(source: str) -> Iterator[tuple[int, str, re.Match[str]]]:
             yield line, command, match
 
 
+def _document_command_args(match: re.Match[str]) -> list[str]:
+    args = shlex.split(match["args"].replace("\\\n", ""), comments=True)
+    if args[-2:-1] == [">"]:
+        return args[:-2]  # The shell handles a trailing stdout redirect.
+    return args
+
+
 def assert_document_commands(path: Path) -> None:
     """Resolve TunnelHolder commands in both fenced blocks and inline code."""
     source = path.read_text(encoding="utf-8")
@@ -65,9 +80,7 @@ def assert_document_commands(path: Path) -> None:
     for line, command, match in _document_commands(source):
         location = f"{path}:{line}: {command}"
         try:
-            args = shlex.split(match["args"].replace("\\\n", ""), comments=True)
-            if args[-2:-1] == [">"]:
-                args = args[:-2]  # The shell handles a trailing stdout redirect.
+            args = _document_command_args(match)
             parsed, unknown = parser.parse_known_args(args)
         except (ValueError, TunnelHolderError) as error:
             pytest.fail(f"{location}: {error}")
@@ -88,6 +101,96 @@ def assert_document_commands(path: Path) -> None:
 @pytest.mark.parametrize("path", PAGES, ids=lambda path: str(path.relative_to(ROOT)))
 def test_document_commands(path):
     assert_document_commands(path)
+
+
+def _reference_tables(section: str, column: str) -> Iterator[tuple[str, Counter[str]]]:
+    lines = section.splitlines()
+    for index, line in enumerate(lines):
+        if line != f"| {column} | Meaning |":
+            continue
+        label = lines[index - 1] or lines[index - 2]
+        assert lines[index + 1] == "| --- | --- |", f"Invalid table at {label}"
+        rows: Counter[str] = Counter()
+        for row in lines[index + 2 :]:
+            if not row.startswith("|"):
+                break
+            match = re.fullmatch(r"\| `([^`]+)` \| .+ \|", row)
+            assert match is not None, f"Invalid table row {row!r}"
+            rows[match[1]] += 1
+        yield label, rows
+
+
+def test_json_reference():
+    source = (ROOT / "docs/json.md").read_text(encoding="utf-8")
+    markdown = FENCE.sub("", source)
+    public_commands = tuple(command for command in cli.COMMANDS if not command.hidden)
+    parser = cli.build_parser(public_commands)
+    options = {
+        flag: {
+            command.name
+            for command in cli.COMMANDS
+            if any(option.flag == flag for option in command.options)
+        }
+        for flag in ("--json", "--no-input")
+    }
+
+    no_input = set()
+    for _, _, match in _document_commands(source):
+        args = _document_command_args(match)
+        if "--no-input" in args:
+            parsed = parser.parse_args(args)
+            assert parsed.no_input
+            no_input.add(parsed._command_parser.command.name)
+    assert no_input == options["--no-input"]
+
+    expected = {
+        "The envelope": {"envelope": _ENVELOPE_FIELDS, "problems[]": _PROBLEM_FIELDS},
+        "config check": {"data": {"path"}},
+        **ACTION_FIELDS,
+    }
+    for command, arrays in _DATA_FIELDS.items():
+        expected[command] = {
+            "data": set(arrays),
+            **{f"data.{key}[]": fields for key, fields in arrays.items()},
+        }
+    expected["status"]["data.tunnels[]"] = _DATA_FIELDS["status"]["tunnels"] | {
+        "password_helper"
+    }
+    expected["doctor"].update(
+        {
+            "data.places[]": _DATA_FIELDS["doctor"]["places"] | {"namespace"},
+            "data.places[].programs[]": _PROGRAM_FIELDS,
+            "data.places[].namespace": {"available", "reason", "detail"},
+        }
+    )
+
+    sections = re.split(r"^### (.+)$", markdown, flags=re.MULTILINE)
+    documented = {}
+    for heading, section in zip(sections[1::2], sections[2::2], strict=True):
+        command = heading
+        if heading != "The envelope":
+            span = INLINE_CODE.fullmatch(heading)
+            assert span is not None and span["body"].startswith("th "), heading
+            parsed = parser.parse_args(shlex.split(span["body"])[1:])
+            assert parsed.json, heading
+            command = parsed._command_parser.command.name
+        assert command not in documented, f"Duplicate JSON heading for {command}"
+
+        tables = {}
+        for label, rows in _reference_tables(section, "Field"):
+            object_path = re.search(r"`([^`]+)`[^`]*$", label)
+            assert object_path is not None, f"Missing JSON object path at {label}"
+            assert object_path[1] not in tables, f"Duplicate JSON table at {label}"
+            tables[object_path[1]] = rows
+        documented[command] = tables
+
+    assert documented.keys() - {"The envelope"} == options["--json"]
+    assert documented == {
+        command: {path: Counter(fields) for path, fields in tables.items()}
+        for command, tables in expected.items()
+    }
+    [(_, codes)] = _reference_tables(markdown, "Code")
+    assert codes == Counter(_PROBLEM_CODES)
 
 
 def test_configuration_field_table():
@@ -137,12 +240,20 @@ def test_configuration_field_table():
     assert Counter(actual) == Counter(expected)
 
 
+@pytest.fixture
+def document_env(th_env):
+    env, _ = th_env
+    profile = Path(env["HOME"]) / "vpn/office.ovpn"
+    profile.parent.mkdir()
+    profile.write_bytes((ROOT / "tests/data/ovpn/nordvpn.ovpn").read_bytes())
+    return env
+
+
 @pytest.mark.parametrize(
     "path", sorted((ROOT / "examples").glob("*.toml")), ids=lambda path: path.name
 )
-def test_example_configuration(path, th_env, run_th):
-    env, _ = th_env
-    config = paths.config_path(env)
+def test_example_configuration(path, document_env, run_th):
+    config = paths.config_path(document_env)
     config.parent.mkdir(parents=True)
     config.write_bytes(path.read_bytes())
     result = run_th("config", "check")
@@ -152,7 +263,6 @@ def test_example_configuration(path, th_env, run_th):
 def _complete_config_blocks() -> Iterator[tuple[Path, int, str]]:
     # An opening fence labeled exactly "toml" is a complete, copyable config.
     # Use "toml fragment" for examples that require other tables.
-    # This covers the Mac quick start and both Linux paths in docs/holders.md.
     for path in PAGES:
         source = path.read_text(encoding="utf-8")
         for fence in FENCE.finditer(source):
@@ -167,9 +277,8 @@ def _complete_config_blocks() -> Iterator[tuple[Path, int, str]]:
         for path, line, content in _complete_config_blocks()
     ],
 )
-def test_document_configuration(location, content, th_env, run_th):
-    env, _ = th_env
-    config = paths.config_path(env)
+def test_document_configuration(location, content, document_env, run_th):
+    config = paths.config_path(document_env)
     config.parent.mkdir(parents=True)
     config.write_text(content, encoding="utf-8")
     result = run_th("config", "check")

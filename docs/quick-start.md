@@ -1,11 +1,11 @@
 # Quick start
 
-Set up an Alpine Linux holder in Lima on your Mac. You'll sign in to a VPN and open SSH to a server it carries. The example uses AnyConnect. Have your VPN account and the destination's SSH login details ready.
+Set up an Alpine Linux holder in Lima on your Mac. You'll sign in to a VPN and open SSH to a server it carries. The example uses AnyConnect. Have your VPN account and the destination's SSH login details ready. If you have an OpenVPN profile, follow the [OpenVPN guide](tunnels.md#openvpn) for configuration and sign-in.
 
 ## Install on the Mac
 
 1. [Install TunnelHolder on your Mac](../README.md#install-on-your-client). For GlobalProtect, use the [Mac install with the `macos` extra](tunnels.md#mac-client) in place of the plain TunnelHolder install.
-2. Install Lima, which runs the guest: the Linux virtual machine that will hold your VPN. The managed Alpine image needs Lima 2.1.2 or newer. In your Mac terminal with Homebrew, run the following. If the version is older, run `brew upgrade lima` and check again.
+2. Install Lima 2.1.2 or newer to run the Linux virtual machine that will hold your VPN. If you don't have Homebrew, [install it first](https://brew.sh/). In your Mac terminal, run the following. If the version is older, run `brew upgrade lima` and check again.
 
    ```sh
    brew install lima
@@ -28,7 +28,7 @@ Open the printed path in a text editor. In the command below, substitute that pa
 nano "/path/to/config.toml"
 ```
 
-Replace the contents with this TOML, the plain-text format of the configuration file. Keep the names `vm`, `campus` and `cluster` so the commands below match. Set `server` to your VPN endpoint. For GlobalProtect, change `kind` under `[tunnel.campus]` to `"globalprotect"` and follow its [provider options](tunnels.md#palo-alto-globalprotect) if needed. Set `host` and `user` to your SSH server and account. Keep the host name; if the VPN start below prints `Cannot resolve '...' to IPv4 on the holder.`, [use the server's IPv4 address](troubleshooting.md#cannot-resolve-loginexampleedu-to-ipv4-on-the-holder). Add `port` under `[destination.cluster]` if the SSH port differs from 22. In nano, press Ctrl-O, Enter and Ctrl-X to save and exit.
+Replace the contents with this TOML, the plain-text format of the configuration file. Keep the names `vm`, `campus` and `cluster` so the commands below match. Set `server` to your VPN endpoint. For GlobalProtect, change `kind` under `[tunnel.campus]` to `"globalprotect"` and follow its [provider options](tunnels.md#palo-alto-globalprotect) if needed. Set `host` and `user` to your SSH server and account. You can use a [hostname that resolves only through the VPN](tunnels.md#vpn-only-hostnames). If resolution fails, see [the IPv4 lookup steps](troubleshooting.md#cannot-resolve-loginexampleedu-to-ipv4-on-the-holder). Add `port` under `[destination.cluster]` if the SSH port differs from 22. In nano, press Ctrl-O, Enter and Ctrl-X to save and exit.
 
 ```toml
 [holder.vm]
@@ -113,7 +113,7 @@ If you installed from PyPI with pipx, run `pipx upgrade tunnelholder` on your cl
 
 If you installed 0.1.0 from the GitHub archive with uv, switch to PyPI on your client with `uv tool install --force tunnelholder` or use `uv tool install --force 'tunnelholder[macos]'` if you installed the extra.
 
-Upgrade every client that uses a holder before updating that holder, because provisioning it from a client still on 0.1.1 reinstalls the older version. Then run `th holder update NAME` on the client for every configured holder. Version 0.2.0 introduces holder interface version 2. Until a holder speaks interface 2, `th tunnel up TUNNEL`, `th tunnel status`, `th status`, `th check` and `th doctor` can report a `holder-version` problem and suggest `th holder provision NAME`. Follow the [holder upgrade steps](holders.md#update-holders-after-a-client-upgrade).
+Upgrade every client that uses a holder before updating that holder. Provisioning from an older client reinstalls the older version. Then run `th holder update NAME` from an upgraded client for each configured holder. If you are upgrading from 0.2.x to 0.4.0, the holder interface changes to version 3. [Verify each holder update](holders.md#upgrade-from-02x-to-040)
 
 To remove a managed Lima holder, run `th holder delete vm` on the Mac while TunnelHolder is still installed. Read the confirmation prompt before deleting the guest and its pinned host key. Then run `th ssh remove` on your client. If it prints an `Include` line to remove by hand, remove that line from your SSH configuration. Finally, run `uv tool uninstall tunnelholder` or `pipx uninstall tunnelholder`, using the installer you chose.
 

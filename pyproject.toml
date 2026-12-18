@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tunnelholder"
-description = "Command-line tool to reach servers behind Cisco AnyConnect, Palo Alto GlobalProtect or Tailscale over SSH from a Mac or Linux workstation, with the VPNs running on a Linux holder."
+description = "SSH from your Mac or Linux computer to machines on a Tailscale tailnet or behind Cisco AnyConnect, Palo Alto GlobalProtect or OpenVPN, several at once, without putting your computer on those VPNs. The tunnels run on a Linux holder (a Lima VM, a server you reach over SSH, or your desktop), with or without root."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
-keywords = ["vpn", "ssh", "openconnect", "anyconnect", "globalprotect", "tailscale", "lima"]
+keywords = ["vpn", "ssh", "openconnect", "anyconnect", "globalprotect", "openvpn", "tailscale", "lima"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -68,5 +68,6 @@ addopts = "--strict-markers -ra -p pytester"
 markers = [
     "lima: requires limactl on PATH",
     "netns: requires Linux user and network namespaces and /dev/net/tun",
+    "openvpn: requires real OpenVPN 2.6 or newer, openssl and ip",
     "live: requires an explicit --live option for tests using real services",
 ]

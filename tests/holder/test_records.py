@@ -5,14 +5,20 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from tunnelholder import paths
 from tunnelholder.errors import ActionFailed
-from tunnelholder.holder import records
+from tunnelholder.holder import interface, records
+from tunnelholder.tunnel import openconnect, openvpn
+
+_REQUEST_ID = "f123456789abcdef01234567"
 
 
 @pytest.fixture
@@ -152,6 +158,7 @@ def test_inline_options_match(th_env, tunnel):
         record["executable"],
         "--interface=th-campus",
         f"--pid-file={record['pid_file']}",
+        "--writepid=irrelevant-to-openconnect",
     )
     assert records.match(record, env) == records.Match("running")
 
@@ -237,6 +244,11 @@ def test_permission_fallback(th_env, tunnel, monkeypatch, owner, argv0, comm, ex
         record["pid_file"],
     )
     (process / "comm").write_text(comm + "\n", encoding="utf-8")
+    _deny_executable(monkeypatch, process, owner)
+    assert records.match(record, env).state == expected
+
+
+def _deny_executable(monkeypatch, process, owner):
     real_readlink = os.readlink
     real_fstat = os.fstat
     process_info = process.stat()
@@ -256,7 +268,6 @@ def test_permission_fallback(th_env, tunnel, monkeypatch, owner, argv0, comm, ex
 
     monkeypatch.setattr(os, "readlink", readlink)
     monkeypatch.setattr(os, "fstat", fstat)
-    assert records.match(record, env).state == expected
 
 
 def test_round_trip_and_remove(th_env, tunnel):
@@ -268,7 +279,8 @@ def test_round_trip_and_remove(th_env, tunnel):
     assert path == paths.state_dir(env) / "tunnels" / "campus.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert records.read("campus", env) == record
-    assert record["record"] == record["interface_version"] == 2
+    assert record["record"] == record["interface_version"] == 3
+    assert record["request"] is None
     assert (record["mode"], record["helper"], record["addresses"]) == (
         "system",
         None,
@@ -289,19 +301,24 @@ def test_round_trip_and_remove(th_env, tunnel):
     assert list(path.parent.iterdir()) == []
 
 
-def test_v1_record_is_read_listed_and_stopped(th_env, tunnel, run_th, calls):
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("kind", ["anyconnect", "tailscale"])
+def test_legacy_record_is_read_listed_and_stopped(
+    th_env, tunnel, run_th, calls, version, kind
+):
     env, _ = th_env
     record, process = tunnel
     path = records.write(record, env)
-    legacy = {
-        key: value
-        for key, value in record.items()
-        if key not in {"mode", "helper", "addresses"}
-    }
-    legacy.update(record=1, interface_version=1)
+    expected = record.copy()
+    del expected["request"]
+    expected.update(record=version, interface_version=version)
+    legacy = expected.copy()
+    if version == 1:
+        for key in ("mode", "helper", "addresses"):
+            del legacy[key]
     path.write_text(json.dumps(legacy), encoding="utf-8")
     loaded = records.read("campus", env)
-    assert loaded == {**record, "record": 1, "interface_version": 1}
+    assert loaded == expected
     assert records.list(env) == [loaded]
     assert records.match(loaded, env).state == "running"
     with pytest.raises(ActionFailed, match="unknown record version"):
@@ -310,13 +327,13 @@ def test_v1_record_is_read_listed_and_stopped(th_env, tunnel, run_th, calls):
 
     original = (process / "cmdline").read_bytes()
     (process / "cmdline").write_bytes(original.replace(b"th-campus\0", b"other\0"))
-    blocked = run_th("agent", "stop", "campus", "anyconnect")
+    blocked = run_th("agent", "stop", "campus", kind)
     assert blocked.returncode == 1 and "process identity mismatch" in blocked.stderr
     assert all(call["program"] != "sudo" for call in calls())
     assert path.exists()
 
     (process / "cmdline").write_bytes(original)
-    stopped = run_th("agent", "stop", "campus", "anyconnect")
+    stopped = run_th("agent", "stop", "campus", kind)
     assert stopped.returncode == 0, stopped.stderr
     assert records.match(loaded, env).state == "gone"
     assert not path.exists()
@@ -327,15 +344,208 @@ def test_v1_record_is_read_listed_and_stopped(th_env, tunnel, run_th, calls):
     )
 
 
+def test_tailscale_stop_after_vpn_exited(th_env, tunnel, run_th, state):
+    env, _ = th_env
+    record, process = tunnel
+    records.write(record, env)
+    shutil.rmtree(process)
+    state.update(lambda data: data.update(backend_state="Running"))
+    result = run_th("agent", "stop", "campus", "tailscale")
+    assert result.returncode == 0, result.stderr
+    assert state.load()["backend_state"] == "Stopped"
+
+
 def test_unknown_record_version_is_invalid(th_env, tunnel):
     env, _ = th_env
     record, _ = tunnel
     path = records.write(record, env)
-    path.write_text(json.dumps({**record, "record": 3}), encoding="utf-8")
+    path.write_text(json.dumps({**record, "record": 4}), encoding="utf-8")
     with pytest.raises(ActionFailed, match="unknown record version") as failure:
         records.read("campus", env)
     assert failure.value.problems[0].code == "invalid-record"
     assert records.list(env) == []
+
+
+@pytest.fixture(params=["system", "namespace"])
+def openvpn_record(th_env, state, request):
+    env, home = th_env
+    mode = request.param
+    definition = {
+        "name": "campus",
+        "kind": "openvpn",
+        "hosts": ["office.example.org"],
+        "remotes": [["vpn.example.org", 1194, "udp"]],
+        "credentials": "client",
+        "user": None,
+    }
+    directory = paths.state_dir(env) / "tunnels"
+    executable = (home / "bin/openvpn").resolve()
+    executable.touch()
+    pid_file = directory / "campus.pid"
+    args = [str(executable), "--writepid", str(pid_file), "--dev", "th-campus"]
+    pid = int(
+        state.update(lambda data: state.start_process(data, args, start_time=12345))
+    )
+    helper = addresses = None
+    if mode == "namespace":
+        helper_pid = int(
+            state.update(
+                lambda data: state.start_process(data, ["helper"], start_time=123)
+            )
+        )
+        helper = {"pid": helper_pid, "pid_start": "123"}
+        addresses = {"office.example.org": ["192.0.2.20"]}
+    record = records.make_record(
+        definition,
+        pid=pid,
+        executable=executable,
+        interface="th-campus",
+        pid_file=pid_file,
+        log=directory / "campus.log",
+        user="alice",
+        client="lab",
+        mode=mode,
+        helper=helper,
+        addresses=addresses,
+        request=_REQUEST_ID,
+        env=env,
+    )
+    return record, paths.proc_root(env) / str(pid)
+
+
+def test_stop_after_concurrent_openvpn_start(th_env, openvpn_record, monkeypatch):
+    env, _ = th_env
+    record, _ = openvpn_record
+    change = openconnect._change
+    stop = Mock()
+
+    @contextmanager
+    def after_start(env):
+        with change(env):
+            records.write(record, env)
+        with change(env) as directory:
+            yield directory
+            stop.assert_called_once_with("campus", record, env)
+
+    monkeypatch.setattr(openconnect, "_change", after_start)
+    monkeypatch.setattr(openvpn, "stop", stop)
+    args = SimpleNamespace(name="campus", kind="anyconnect")
+    interface.stop(SimpleNamespace(args=args, env=env))
+
+
+def test_openvpn_record_round_trip(th_env, openvpn_record):
+    env, _ = th_env
+    record, process = openvpn_record
+    records.write(record, env)
+    assert records.read("campus", env) == record
+    assert record["record"] == record["interface_version"] == 3
+    assert record["request"] == _REQUEST_ID
+    assert record["definition"]["remotes"] == [["vpn.example.org", 1194, "udp"]]
+    assert record["executable"] == os.readlink(process / "exe")
+    assert records.match(record, env).state == "running"
+
+    _cmdline(
+        process,
+        record["executable"],
+        f"--writepid={record['pid_file']}",
+        "--dev=th-campus",
+    )
+    exe = process / "exe"
+    exe.unlink()
+    exe.symlink_to(record["executable"] + " (deleted)")
+    assert records.match(record, env).state == "running"
+    _stat(process, "openvpn", "67890")
+    assert records.match(record, env).state == "gone"
+
+
+@pytest.mark.parametrize(
+    "request_value", [None, "f" * 23, "f" * 25, "F" * 24, 42, True]
+)
+def test_invalid_openvpn_record_request(th_env, openvpn_record, request_value):
+    env, _ = th_env
+    record, _ = openvpn_record
+    with pytest.raises(ActionFailed, match="invalid request ID"):
+        records.write({**record, "request": request_value}, env)
+
+
+def test_missing_request_field_is_invalid(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    path = records.write(record, env)
+    del record["request"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ActionFailed, match="unexpected fields"):
+        records.read("campus", env)
+
+
+def test_openconnect_record_must_have_null_request(th_env, tunnel):
+    env, _ = th_env
+    record, _ = tunnel
+    with pytest.raises(ActionFailed, match="invalid request ID"):
+        records.write({**record, "request": _REQUEST_ID}, env)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--writepid", "{pid_file}", "--writepid={pid_file}", "--dev=th-campus"],
+        ["--writepid", "{pid_file}", "--dev", "th-campus", "--dev=th-campus"],
+        ["--writepid", "{pid_file}", "--dev", "other"],
+        ["--pid-file", "{pid_file}", "--dev", "th-campus"],
+        ["--writepid", "{pid_file}"],
+    ],
+)
+def test_openvpn_option_mismatch(th_env, openvpn_record, options):
+    env, _ = th_env
+    record, process = openvpn_record
+    _cmdline(
+        process,
+        record["executable"],
+        *(option.format(pid_file=record["pid_file"]) for option in options),
+    )
+    assert records.match(record, env).state == "mismatch"
+
+
+def test_openvpn_executable_mismatch(th_env, openvpn_record):
+    env, home = th_env
+    record, process = openvpn_record
+    exe = process / "exe"
+    exe.unlink()
+    exe.symlink_to(home / "bin/openconnect")
+    assert records.match(record, env).state == "mismatch"
+
+
+@pytest.mark.parametrize(
+    "owner, comm, argv0",
+    [
+        (0, "openvpn", None),
+        (0, "openconnect", None),
+        (0, "openvpn", "another-executable"),
+        (1000, "openvpn", None),
+    ],
+)
+def test_openvpn_unreadable_executable(
+    th_env, openvpn_record, monkeypatch, owner, comm, argv0
+):
+    env, _ = th_env
+    record, process = openvpn_record
+    _cmdline(
+        process,
+        argv0 or record["executable"],
+        "--writepid",
+        record["pid_file"],
+        "--dev",
+        record["interface"],
+    )
+    (process / "comm").write_text(comm + "\n", encoding="utf-8")
+    _deny_executable(monkeypatch, process, owner)
+    fallback = (
+        record["mode"] == "system"
+        and owner == 0
+        and comm == "openvpn"
+        and argv0 is None
+    )
+    assert records.match(record, env).state == ("running" if fallback else "mismatch")
 
 
 def _make_namespace_record(record, env, **fields):

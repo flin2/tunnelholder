@@ -1,6 +1,7 @@
 """Build login commands and parse their results without evaluating the output."""
 
 import io
+import json
 import os
 import re
 import sys
@@ -13,14 +14,17 @@ from types import MappingProxyType
 from typing import Any
 
 from .. import output, paths
-from ..errors import ActionFailed, Problem
+from ..errors import ActionFailed, ConfigError, Problem
+from ..holder.interface import _object
 from ..run import find_program
+from . import ovpn
 
 MAX_OUTPUT_BYTES = 1024 * 1024
 _WANTED = {
     "anyconnect": ("HOST", "COOKIE", "FINGERPRINT"),
     "globalprotect": ("HOST", "USER", "COOKIE", "OS"),
 }
+_OPENVPN_FIELDS = {"profile", "username", "password"}
 _NAME = re.compile(rb"[A-Z_]+")
 _UNQUOTED = re.compile(rb"[A-Za-z0-9@%+=:,./_-]*")
 _QUOTED = re.compile(rb"'[^'\r\x00]*'")
@@ -35,11 +39,13 @@ class LoginResult:
     """The validated login fields for one VPN kind."""
 
     kind: str
-    values: Mapping[str, str]
+    values: Mapping[str, str | None]
 
 
-def _kind(definition: Mapping[str, Any]) -> str:
+def _kind(definition: Mapping[str, Any], *, openvpn: bool = False) -> str:
     kind = definition.get("kind")
+    if openvpn and kind == "openvpn":
+        return kind
     if kind not in ("anyconnect", "globalprotect"):
         raise ActionFailed(Problem("login-kind", "Login requires a VPN tunnel kind."))
     return kind
@@ -118,6 +124,43 @@ def _invalid(field: str, reason: str) -> ActionFailed:
     return ActionFailed(Problem("login-result", f"Login result {field} {reason}."))
 
 
+def _invalid_openvpn(field: str, reason: str) -> ActionFailed:
+    return ActionFailed(Problem("openvpn-config", f"OpenVPN login {field} {reason}."))
+
+
+def _parse_openvpn(raw: bytes, definition: Mapping[str, Any]) -> LoginResult:
+    if b"\n" in raw.removesuffix(b"\n") or b"\r" in raw:
+        raise _invalid_openvpn("result", "must be one UTF-8 JSON object on one line")
+    try:
+        values = _object(raw)
+    except ConfigError:
+        raise _invalid_openvpn(
+            "result", "must be one UTF-8 JSON object on one line"
+        ) from None
+    if values.keys() != _OPENVPN_FIELDS or not isinstance(values["profile"], str):
+        raise _invalid_openvpn("result", "has invalid fields")
+
+    username, password = values["username"], values["password"]
+    if definition.get("credentials") is None:
+        if username is not None or password is not None:
+            raise _invalid_openvpn("result", "must not include credentials")
+    elif not isinstance(username, str) or not isinstance(password, str):
+        raise _invalid_openvpn("result", "must include a username and password")
+    ovpn.build_input("", username, password)
+
+    try:
+        profile = ovpn.parse_cleaned(values["profile"], "from the client")
+    except ActionFailed:
+        # A directive name in an invalid feed can itself contain a secret.
+        raise _invalid_openvpn(
+            "result", "contains an invalid cleaned profile"
+        ) from None
+    if [list(remote) for remote in profile.remotes] != definition.get("remotes"):
+        raise _invalid_openvpn("profile", "names different servers than the request")
+    values["profile"] = profile.text
+    return LoginResult("openvpn", MappingProxyType(values))
+
+
 def parse(
     raw: bytes | str,
     definition: Mapping[str, Any],
@@ -125,18 +168,21 @@ def parse(
     note: Callable[[str], None] = output.note,
 ) -> LoginResult:
     """Validate helper output or a canonical result with secret-free messages."""
-    kind = _kind(definition)
-    wanted = _WANTED[kind]
+    kind = _kind(definition, openvpn=True)
+    invalid = _invalid_openvpn if kind == "openvpn" else _invalid
     if len(raw) > MAX_OUTPUT_BYTES:
-        raise _invalid("output", "exceeds 1 MiB")
+        raise invalid("output", "exceeds 1 MiB")
     if isinstance(raw, str):
         try:
             raw = raw.encode("utf-8")
         except UnicodeEncodeError:
-            raise _invalid("output", "is not valid UTF-8") from None
+            raise invalid("output", "is not valid UTF-8") from None
         if len(raw) > MAX_OUTPUT_BYTES:
-            raise _invalid("output", "exceeds 1 MiB")
+            raise invalid("output", "exceeds 1 MiB")
+    if kind == "openvpn":
+        return _parse_openvpn(raw, definition)
 
+    wanted = _WANTED[kind]
     values: dict[str, str] = {}
     skipped = 0
     for line in io.BytesIO(raw):
@@ -184,7 +230,18 @@ def parse(
 
 
 def canonical(result: LoginResult) -> bytes:
-    """Serialize just the wanted fields, in order, within the parser's size limit."""
+    """Serialize the result for the feed or the holder's test start program."""
+    if result.kind == "openvpn":
+        try:
+            return json.dumps(
+                {field: result.values[field] for field in _OPENVPN_FIELDS},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except UnicodeEncodeError:
+            raise _invalid_openvpn("output", "is not valid UTF-8") from None
+
     lines = []
     for field in _WANTED[result.kind]:
         value = result.values[field].encode("utf-8")

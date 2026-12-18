@@ -29,6 +29,19 @@ host = "cluster.example.org"
 tunnel = "campus"
 routes = ["office"]
 """
+_OPENVPN = """
+[tunnel.provider]
+kind = "openvpn"
+config = "/example/provider.ovpn"
+
+[destination.login]
+host = "login.example.org"
+tunnel = "provider"
+routes = ["office"]
+"""
+_OPENVPN_HOME_FIX = (
+    "Install OpenVPN 2.6 or newer under the home directory. See the holders page."
+)
 _TAILNET = """
 [tunnel.tailnet]
 kind = "tailscale"
@@ -189,6 +202,111 @@ def test_holder_openconnect_minimum(
         assert "openconnect 8.20 or newer" in report["problems"][0]["message"]
 
 
+@pytest.mark.parametrize("mode", ["system", "namespace"])
+@pytest.mark.parametrize("openconnect", [False, True])
+@pytest.mark.parametrize("tailnet", [False, True])
+def test_openvpn_required_programs(
+    th_env, run_th, loopback_holder, mode, openconnect, tailnet
+):
+    env, _ = th_env
+    text = _SSH + f'vpn_mode = "{mode}"\n' + _OPENVPN
+    if openconnect:
+        text += _VPN
+    if tailnet:
+        text += _TAILNET
+    _configure(env, text)
+    _os_release(loopback_holder("lab"), "ID=debian\n")
+
+    report = _doctor(run_th, 0, namespace="office" if mode == "namespace" else None)
+    client, holder = report["data"]["places"]
+    expected_client = ["ssh", "openconnect-sso"] if openconnect else ["ssh"]
+    assert list(_programs(client)) == expected_client
+    programs = _programs(holder)
+    expected_holder = {"python3", "openvpn"}
+    if openconnect:
+        expected_holder.add("openconnect")
+    if mode == "system":
+        expected_holder.update(("ip", "sudo"))
+        if openconnect:
+            expected_holder.update(("vpn-slice", "dig"))
+    if tailnet:
+        expected_holder.add("tailscale")
+    assert programs.keys() == expected_holder
+    assert len(holder["programs"]) == len(expected_holder)
+    assert programs["openvpn"] == {
+        "name": "openvpn",
+        "required": True,
+        "found": True,
+        "version": "2.6.14",
+        "minimum": "2.6",
+        "known_good": "2.6.14",
+        "install": "sudo apt install openvpn" if mode == "system" else None,
+    }
+
+
+@pytest.mark.parametrize("mode", ["system", "namespace"])
+@pytest.mark.parametrize(
+    "system, install",
+    [("alpine", "sudo apk add openvpn"), ("debian", "sudo apt install openvpn")],
+)
+def test_openvpn_below_minimum(
+    th_env, run_th, state, loopback_holder, mode, system, install
+):
+    env, _ = th_env
+    _configure(env, _SSH + f'vpn_mode = "{mode}"\n' + _OPENVPN)
+    _os_release(loopback_holder("lab"), f"ID={system}\n")
+    state.update(
+        lambda data: data["replies"].update(
+            {"openvpn --version": {"stdout": "OpenVPN 2.5.11 x86_64\n"}}
+        )
+    )
+    report = _doctor(run_th, 1, namespace="office" if mode == "namespace" else None)
+    assert report["problems"] == [
+        {
+            "code": "program-outdated",
+            "message": "office needs openvpn 2.6 or newer (found 2.5.11).",
+            "fix": install if mode == "system" else _OPENVPN_HOME_FIX,
+        }
+    ]
+
+
+def test_openvpn_namespace_unavailable(th_env, run_th, state, loopback_holder):
+    env, _ = th_env
+    _configure(env, _SSH + 'vpn_mode = "namespace"\n' + _OPENVPN)
+    loopback_holder("lab")
+    capability = {"available": False, "reason": "tun-missing", "detail": "missing"}
+    state.update(lambda data: data["replies"].update({"netns capability": capability}))
+
+    report = _doctor(run_th, 1, namespace="office")
+    assert report["data"]["places"][1]["namespace"] == capability
+    assert [(p["code"], p["fix"]) for p in report["problems"]] == [
+        (
+            "namespace-unavailable",
+            "Ask an administrator to load the tun module so that /dev/net/tun exists, "
+            "or use another holder.",
+        )
+    ]
+
+
+def test_openvpn_lima_doctor(th_env, run_th, state, loopback_holder):
+    env, _ = th_env
+    _configure(env, _LIMA + _OPENVPN.replace('routes = ["office"]', 'routes = ["vm"]'))
+    _os_release(loopback_holder("vm"), "ID=alpine\n")
+    assert run_th("ssh", "install").returncode == 0
+    state.update(
+        lambda data: data["instances"].update({"th-vm": {"status": "Running"}})
+    )
+
+    report = _doctor(run_th, 0)
+    client, holder = report["data"]["places"]
+    assert list(_programs(client)) == ["ssh", "limactl"]
+    programs = _programs(holder)
+    assert list(programs) == ["python3", "openvpn", "ip", "sudo", "nft"]
+    assert programs["openvpn"]["install"] == "sudo apk add openvpn"
+    assert programs["python3"]["install"] is None
+    assert programs["nft"]["install"] is None
+
+
 @pytest.mark.parametrize("version", [None, "12.0"])
 def test_globalprotect_uses_the_macos_extra(th_env, monkeypatch, calls, version):
     env, _ = th_env
@@ -295,9 +413,9 @@ def test_healthy_doctor_is_read_only(th_env, run_th, state, calls, loopback_hold
     client, vm_place, office_place = reply["data"]["places"]
     assert set(_programs(client)) == {"ssh", "limactl", "openconnect-sso"}
     assert _programs(client)["openconnect-sso"]["version"] == "0.8.1"
-    vpn_programs = {"python3", "openconnect", "vpn-slice", "dig", "ip", "sudo"}
-    assert set(_programs(vm_place)) == vpn_programs | {"nft"}
-    assert set(_programs(office_place)) == vpn_programs | {"tailscale"}
+    vpn_programs = ["python3", "openconnect", "vpn-slice", "dig", "ip", "sudo"]
+    assert list(_programs(vm_place)) == [*vpn_programs, "nft"]
+    assert list(_programs(office_place)) == [*vpn_programs, "tailscale"]
     assert _programs(vm_place)["nft"]["install"] is None
     assert _programs(vm_place)["python3"]["install"] is None
     assert _programs(vm_place)["dig"]["install"] == "apk add bind-tools"
@@ -461,9 +579,10 @@ def test_namespace_doctor_fixes_for_its_required_programs(
     th_env, run_th, state, loopback_holder
 ):
     env, _ = th_env
-    _configure(env, _SSH + 'vpn_mode = "namespace"\n' + _VPN)
+    _configure(env, _SSH + 'vpn_mode = "namespace"\n' + _VPN + _OPENVPN)
     remote = loopback_holder("lab")
     (remote / "bin/openconnect").unlink()
+    (remote / "bin/openvpn").unlink()
     _script_hello(state, version="3.10.1")
     report = _doctor(run_th, 1, namespace="office")
     assert [(p["code"], p["fix"]) for p in report["problems"]] == [
@@ -476,6 +595,7 @@ def test_namespace_doctor_fixes_for_its_required_programs(
             "program-missing",
             "Install openconnect under the home directory; see the holders page.",
         ),
+        ("program-missing", _OPENVPN_HOME_FIX),
     ]
 
 

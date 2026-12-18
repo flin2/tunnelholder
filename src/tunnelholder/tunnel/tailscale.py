@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
+import subprocess
 import time
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
 from .. import output, run
@@ -55,9 +59,81 @@ def _up_flags(device: str) -> list[str]:
     ]
 
 
-def _status(env: Env, timeout: float = 10) -> dict | None:
+def manual_up_command(device: str) -> str:
+    """Format the command an operator can run on a user-managed holder."""
+    return shlex.join(["sudo", "tailscale", "up", *_up_flags(device)])
+
+
+def _check_channel(cancel=None) -> None:
+    if (cancel and cancel.pending) or run.output_hung_up():
+        raise handoff._Cancelled
+
+
+def _pause(deadline: float) -> None:
+    until = time.monotonic() + min(1, _remaining(deadline))
+    while (left := until - time.monotonic()) > 0:
+        _check_channel()
+        time.sleep(min(handoff._POLL, left))
+
+
+def _signal_command(child, sig, env):
+    # Signal only this command's group, from outside it so sudo forwards TERM.
+    try:
+        os.killpg(child.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # sudo may exec the root command. Only its unreaped PID is ours.
+        if child.args[0] == "sudo" and child.poll() is None:
+            run.run(
+                ["sudo", "-n", "kill", f"-{sig.name[3:]}", str(child.pid)],
+                timeout=5,
+                env=env,
+                check=False,
+            )
+
+
+def _pending_command(cancel, argv, *, timeout, capture_output, check, input, **options):
+    """Watch the SSH channel while draining status output or streaming enrollment."""
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with cancel.defer():
+        _check_channel(cancel)
+        with subprocess.Popen(argv, process_group=0, **options) as child:
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    _check_channel(cancel)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    try:
+                        out, err = child.communicate(timeout=min(handoff._POLL, left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if child.returncode is None:
+                    _signal_command(child, signal.SIGTERM, options["env"])
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        _signal_command(child, signal.SIGKILL, options["env"])
+            result = subprocess.CompletedProcess(argv, child.returncode, out, err)
+        # Keep cancellation deferred because Popen.__del__ swallows exceptions.
+        del child
+        if check:
+            result.check_returncode()
+        return result
+
+
+def _status(env: Env, timeout: float = 10, *, runner=subprocess.run) -> dict | None:
     result = run.run(
-        ["tailscale", "status", "--json"], timeout=timeout, env=env, check=False
+        ["tailscale", "status", "--json"],
+        timeout=timeout,
+        env=env,
+        check=False,
+        runner=runner,
     )
     if result.returncode:
         return None
@@ -83,18 +159,26 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _ensure_service(deadline: float, env: Env) -> None:
+def _ensure_service(deadline: float, env: Env, runner) -> None:
     command = ["sudo", "-n", "rc-service", "tailscale"]
     while True:
         result = run.run(
-            [*command, "status"], timeout=_remaining(deadline), env=env, check=False
+            [*command, "status"],
+            timeout=_remaining(deadline),
+            env=env,
+            check=False,
+            runner=runner,
         )
         if result.returncode != _SERVICE_STARTING:
             break
-        time.sleep(min(1, _remaining(deadline)))
+        _pause(deadline)
     if result.returncode == _SERVICE_STOPPED:
         result = run.run(
-            [*command, "start"], timeout=_remaining(deadline), env=env, check=False
+            [*command, "start"],
+            timeout=_remaining(deadline),
+            env=env,
+            check=False,
+            runner=runner,
         )
     if result.returncode:
         raise ActionFailed(
@@ -109,9 +193,9 @@ def _ensure_service(deadline: float, env: Env) -> None:
         )
 
 
-def _wait_for_backend(deadline: float, env: Env) -> str:
+def _wait_for_backend(deadline: float, env: Env, runner) -> str:
     while True:
-        status = _status(env, timeout=min(10, _remaining(deadline)))
+        status = _status(env, timeout=min(10, _remaining(deadline)), runner=runner)
         state = status["BackendState"] if status else None
         if state in ("Running", "NeedsLogin", "Stopped", "NeedsMachineAuth"):
             return state
@@ -124,7 +208,7 @@ def _wait_for_backend(deadline: float, env: Env) -> str:
                     "On the holder, run tailscale status.",
                 )
             )
-        time.sleep(min(1, _remaining(deadline)))
+        _pause(deadline)
 
 
 def _show_start(name: str, probes: list[dict]) -> None:
@@ -153,8 +237,9 @@ def holder_start(request_id: str, definition: dict, env: Env) -> None:
                 interface.mark_request(request_id, "started", env)
                 cleanup.callback(handoff._finish_request, request_id, env)
             deadline = time.monotonic() + timeout
-            _ensure_service(deadline, env)
-            state = _wait_for_backend(deadline, env)
+            runner = partial(_pending_command, cancel)
+            _ensure_service(deadline, env, runner)
+            state = _wait_for_backend(deadline, env, runner)
             if state == "NeedsMachineAuth":
                 raise _approval(definition["name"], definition["device"], "")
             if state in ("NeedsLogin", "Stopped"):
@@ -163,6 +248,7 @@ def holder_start(request_id: str, definition: dict, env: Env) -> None:
                     timeout=enroll_timeout(timeout),
                     env=env,
                     capture=False,
+                    runner=runner,
                 )
             _show_start(
                 definition["name"], openconnect.report_probes(definition["probes"], env)
@@ -244,6 +330,7 @@ def observe(
     env: Env,
     *,
     batch: bool = False,
+    no_input: bool = False,
     timeout: float = 180,
 ) -> dict:
     """Read the backend, paths and probes for a tailnet without logging in."""
@@ -263,6 +350,7 @@ def observe(
         payload=payload,
         read_only=True,
         batch=batch,
+        no_input=no_input,
         timeout=timeout,
         env=env,
     )
@@ -281,12 +369,20 @@ def observe(
 
 
 def client_start(
-    config: Config, name: str, holder: str, *, replace: bool, env: Env
+    config: Config,
+    name: str,
+    holder: str,
+    *,
+    replace: bool,
+    no_input: bool = False,
+    env: Env,
 ) -> int:
     target = config.holders[holder]
     if target.kind != "lima":
-        interface.check_hello(config, holder, read_only=True, env=env)
-        report = observe(config, name, holder, env)
+        interface.check_hello(
+            config, holder, read_only=True, no_input=no_input, env=env
+        )
+        report = observe(config, name, holder, env, no_input=no_input)
         tailnet = report["tailnet"]
         if tailnet and tailnet["backend_state"] == "Running":
             _show_start(name, report["probes"])
@@ -294,7 +390,7 @@ def client_start(
         device = interface.build_definition(config, name, holder)["device"]
         if tailnet and tailnet["backend_state"] == "NeedsMachineAuth":
             raise _approval(name, device, f" on {holder!r}")
-        command = shlex.join(["sudo", "tailscale", "up", *_up_flags(device)])
+        command = manual_up_command(device)
         state = tailnet["backend_state"] if tailnet else "unavailable"
         raise ActionFailed(
             Problem(
@@ -305,9 +401,9 @@ def client_start(
         )
 
     payload = interface.request_payload(config, name, holder, replace=replace)
-    interface.check_hello(config, holder, env=env)
+    interface.check_hello(config, holder, no_input=no_input, env=env)
     code, reply = interface.run_session(
-        config, holder, "request", payload=payload, env=env
+        config, holder, "request", payload=payload, no_input=no_input, env=env
     )
     if code or reply is None:
         raise handoff._refused_request(reply or {}, name, holder)
@@ -320,5 +416,6 @@ def client_start(
         tailnet_start_timeout=start_timeout,
         # The holder's wait and its enrollment, with a minute for the session.
         timeout=start_timeout + enroll_timeout(start_timeout) + 60,
+        no_input=no_input,
         env=env,
     )

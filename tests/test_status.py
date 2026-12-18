@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timedelta
 
 import pytest
+from standins.driver import State
 
 from tunnelholder import __version__, paths
 from tunnelholder.holder import records
@@ -169,7 +170,7 @@ routes = ["vm"]
         "kind": "lima",
         "state": "running",
         "version": __version__,
-        "interface": 2,
+        "interface": 3,
     }
     assert {name: holders[name]["state"] for name in ("lab", "office", "missing")} == {
         "lab": "stopped",
@@ -300,6 +301,95 @@ routes = ["vm"]
     assert "Tunnel tailnet on vm: up (Running, device desk-1)\n" in human.stdout
 
 
+@pytest.mark.parametrize("mode", ["system", "namespace"])
+def test_openvpn_status_in_each_mode(th_env, loopback_holder, run_th, state, mode):
+    env, _ = th_env
+    holder = loopback_holder("office")
+    holder_env = {
+        **env,
+        "HOME": str(holder),
+        "XDG_STATE_HOME": str(holder / ".local/state"),
+    }
+    executable = (holder / "bin/openvpn").resolve()
+    pid_file = holder / "campus.pid"
+    host = "127.0.0.1"
+    device = "th-campus"
+    remote_state = State(state.root, holder)
+
+    def establish(data):
+        pid = remote_state.start_process(
+            data, [str(executable), "--dev", device, "--writepid", str(pid_file)]
+        )
+        if mode == "system":
+            data["interfaces"][device] = "UP"
+            data["routes"].update({host: f"dev {device}", "default": "dev eth0"})
+            return int(pid), None
+        helper = remote_state.start_process(data, ["namespace-openvpn"])
+        data["namespaces"][helper] = {
+            "openconnect": pid,
+            "device": device,
+            "routes": {host: {"dev": device, "host": True}},
+            "default": [],
+        }
+        return int(pid), {"pid": int(helper), "pid_start": helper}
+
+    pid, helper = state.update(establish)
+    record = records.make_record(
+        {"name": "campus", "kind": "openvpn", "hosts": [host], "credentials": None},
+        pid=pid,
+        executable=executable,
+        interface=device,
+        pid_file=pid_file,
+        log=holder / "campus.log",
+        user="alice",
+        client="test",
+        mode=mode,
+        helper=helper,
+        addresses={host: [host]} if helper else None,
+        request="a" * 24,
+        env=holder_env,
+    )
+    records.write(record, holder_env)
+    with socket.socket() as server:
+        server.bind((host, 0))
+        server.listen()
+        _write_config(
+            env,
+            f"""
+[holder.office]
+kind = "ssh"
+ssh = "office"
+vpn_mode = "{mode}"
+
+[tunnel.campus]
+kind = "openvpn"
+config = "/example/provider.ovpn"
+
+[destination.cluster]
+host = "{host}"
+port = {server.getsockname()[1]}
+tunnel = "campus"
+routes = ["office"]
+""",
+        )
+        data = _report(run_th("status", "--json"))
+        status = run_th("status")
+        tunnel_status = run_th("tunnel", "status", "campus")
+
+    assert len(data["tunnels"]) == 1
+    row = data["tunnels"][0]
+    assert (row["kind"], row["state"], row["interface"], row["since"]) == (
+        "openvpn",
+        "up",
+        device,
+        record["started"],
+    )
+    detail = f"up via {device}" + (" (namespace)" if mode == "namespace" else "")
+    for result, prefix in ((status, "Tunnel "), (tunnel_status, "")):
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert f"{prefix}campus on office: {detail}" in result.stdout.splitlines()
+
+
 def test_status_observes_only_hello_on_interface_mismatch(
     th_env, loopback_holder, run_th, calls
 ):
@@ -359,7 +449,7 @@ echo '{"interface": 1, "version": "0.99"}'
     )
     result = run_th("tunnel", "status", "campus")
     assert result.returncode == 1, (result.stdout, result.stderr)
-    assert "Holder 'office' does not speak interface 2." in result.stderr
+    assert "Holder 'office' does not speak interface 3." in result.stderr
     assert "It reports TunnelHolder 0.99, interface 1." in result.stderr
     assert "th holder provision office" in result.stderr.splitlines()
     assert "could not read tunnel status" not in result.stderr
@@ -369,7 +459,10 @@ echo '{"interface": 1, "version": "0.99"}'
         if call["program"] == "ssh" and call["args"][-1].split()[-2:-1] == ["agent"]
     ]
     assert [args[-1].split()[-1] for args in sessions] == ["report", "hello"]
-    assert all("ControlMaster=no" in args for args in sessions)
+    assert all(
+        {"ControlMaster=no", "BatchMode=yes", "ConnectTimeout=10", "-T"} <= set(args)
+        for args in sessions
+    )
 
 
 def test_status_with_nothing_to_observe_and_invalid_config(th_env, run_th):

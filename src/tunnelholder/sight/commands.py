@@ -5,7 +5,73 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from ..cli import Context
+    from ..config import Config
+    from .status import HolderState
+
+
+def _tunnel_action(config: Config, tunnel: dict, tailnet: dict | None) -> str | None:
+    from ..errors import ConfigError
+    from ..holder.interface import build_definition
+
+    name, holder, state = tunnel["name"], tunnel["holder"], tunnel["state"]
+    if state == "degraded":
+        return f"th tunnel status {name} --on {holder}"
+    if state != "down":
+        return None
+
+    try:
+        definition = build_definition(config, name, holder)
+    except (ConfigError, OSError):
+        # An unassigned VPN can be down on a holder where it has no hosts to route.
+        return None
+    if tunnel["kind"] == "tailscale":
+        if tailnet is None:
+            return None
+        if tailnet["backend_state"] == "NeedsMachineAuth":
+            device = tailnet["device"] or definition["device"]
+            return (
+                f"Approve device {device!r} on holder {holder!r} "
+                "in the tailnet admin console."
+            )
+        if config.holders[holder].kind != "lima":
+            from ..tunnel.tailscale import manual_up_command
+
+            command = manual_up_command(definition["device"])
+            return f"On holder {holder!r}, run {command}"
+    return f"th tunnel up {name} --on {holder}"
+
+
+def _status_actions(
+    config: Config,
+    data: dict,
+    tailnets: dict[tuple[str, str], dict],
+    holder_states: dict[str, HolderState],
+) -> Iterator[str]:
+    from .status import holder_problem
+
+    for name, state in holder_states.items():
+        problem = holder_problem(config, name, state)
+        if problem is not None and problem.fix:
+            yield problem.fix
+    for tunnel in data["tunnels"]:
+        holder = holder_states.get(tunnel["holder"])
+        if holder is not None and holder.state == "running":
+            tailnet = tailnets.get((tunnel["name"], tunnel["holder"]))
+            if action := _tunnel_action(config, tunnel, tailnet):
+                yield action
+    masters = [
+        route["alias"]
+        for route in data["routes"]
+        if route["master"] and route["connection"] == "closed"
+    ]
+    if masters:
+        yield f"th master up {' '.join(masters)}"
+    for key in data["keys"]:
+        if not key["authorized"]:
+            yield f"th key unlock {key['name']}"
 
 
 def status(ctx: Context) -> dict:
@@ -13,8 +79,11 @@ def status(ctx: Context) -> dict:
     from ..errors import ActionFailed, Problem
     from .status import collect_status
 
-    data, tailnets, observed = collect_status(ctx.config, ctx.env)
-    if not ctx.json:
+    holder_states: dict[str, HolderState] | None = None if ctx.json else {}
+    data, tailnets, observed = collect_status(
+        ctx.config, ctx.env, holder_states=holder_states
+    )
+    if holder_states is not None:
         for holder in data["holders"]:
             output.out(f"Holder {holder['name']}: {holder['state']}")
         for tunnel in data["tunnels"]:
@@ -27,12 +96,25 @@ def status(ctx: Context) -> dict:
                 detail = f" ({', '.join(parts)})"
             if tunnel["interface"]:
                 detail += f" via {tunnel['interface']}"
+            if (
+                tunnel["kind"] == "openvpn"
+                and tunnel["state"] == "up"
+                and ctx.config.holders[holder].vpn_mode == "namespace"
+            ):
+                detail += " (namespace)"
             output.out(f"Tunnel {name} on {holder}: {tunnel['state']}{detail}")
         for route in data["routes"]:
             output.out(f"Route {route['alias']}: {route['connection']}")
         for key in data["keys"]:
             state = "authorized" if key["authorized"] else "not authorized"
             output.out(f"Key {key['name']}: {state}")
+        actions = dict.fromkeys(
+            _status_actions(ctx.config, data, tailnets, holder_states)
+        )
+        if actions:
+            output.out("\nSuggested actions")
+            for action in actions:
+                output.out(f"  {action}")
     if not observed:
         raise ActionFailed(
             Problem(

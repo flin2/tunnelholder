@@ -26,7 +26,8 @@ class Field:
     allowed: tuple[str, ...] = ()
 
 
-VPN_KINDS = ("anyconnect", "globalprotect")
+OPENCONNECT_KINDS = ("anyconnect", "globalprotect")
+VPN_KINDS = (*OPENCONNECT_KINDS, "openvpn")
 
 FIELDS = (
     Field(
@@ -94,7 +95,7 @@ FIELDS = (
         "tunnel",
         "kind",
         str,
-        "`anyconnect`, `globalprotect` or `tailscale`",
+        "`anyconnect`, `globalprotect`, `openvpn` or `tailscale`",
         required="yes",
         allowed=(*VPN_KINDS, "tailscale"),
     ),
@@ -103,16 +104,44 @@ FIELDS = (
         "server",
         str,
         "Host name, or an `https` address with a group path for AnyConnect",
-        VPN_KINDS,
+        OPENCONNECT_KINDS,
         required="yes",
     ),
     Field(
         "tunnel",
         "user",
         str,
-        "The account expected to log in; a different one is a warning. "
-        "AnyConnect has no such field: its helper asks in its window",
-        ("globalprotect",),
+        "For GlobalProtect, the account expected to log in. A different one is a "
+        "warning. For OpenVPN, the username sent, asked for in the terminal "
+        "when absent",
+        ("globalprotect", "openvpn"),
+    ),
+    Field(
+        "tunnel",
+        "config",
+        str,
+        "Path to the .ovpn file on the client",
+        ("openvpn",),
+        required="yes",
+    ),
+    Field(
+        "tunnel",
+        "password_command",
+        list,
+        "Command run on the client without a shell. The first line of its output "
+        "is the password",
+        ("openvpn",),
+    ),
+    Field(
+        "tunnel",
+        "credentials",
+        str,
+        'Where the password stays between authentications. With "client", the holder '
+        'keeps none and a helper on the client answers. With "holder", OpenVPN on the '
+        "holder keeps it while the tunnel runs",
+        ("openvpn",),
+        default="client",
+        allowed=("client", "holder"),
     ),
     Field(
         "tunnel",

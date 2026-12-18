@@ -6,12 +6,13 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from subprocess import CompletedProcess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
 from .. import output, paths
 from ..errors import ActionFailed, Problem
-from ..run import run, ssh_command
+from ..run import SSH_BATCH_OPTIONS, run, ssh_command
 from .render import render
 
 if TYPE_CHECKING:
@@ -29,14 +30,15 @@ class MasterState:
     age_text: str = ""
 
 
-def master_up(ctx: Context) -> None:
+def master_up(ctx: Context) -> dict[str, list[dict[str, str]]]:
     """Open each requested shared connection that is down."""
-    _manage(ctx, _up)
+    options = SSH_BATCH_OPTIONS if ctx.args.no_input else ()
+    return _manage(ctx, partial(_up, options=options), config_options=options)
 
 
-def master_down(ctx: Context) -> None:
+def master_down(ctx: Context) -> dict[str, list[dict[str, str]]]:
     """Request closure and wait for each shared connection to go down."""
-    _manage(ctx, _down)
+    return _manage(ctx, _down)
 
 
 def master_status(ctx: Context) -> None:
@@ -67,23 +69,31 @@ def _manage(
     action: Callable[[Mapping[str, str], str], str],
     *,
     check_config: bool = True,
-) -> None:
+    config_options: tuple[str, ...] = (),
+) -> dict[str, list[dict[str, str]]]:
     problems = []
+    routes = []
     for alias in _aliases(ctx):
         try:
             message = (
                 action(ctx.env, alias)
-                if not check_config or _configured(ctx.env, alias)
+                if not check_config or _configured(ctx.env, alias, *config_options)
                 else "no shared connection configured"
             )
-            output.out(f"{alias}: {message}")
         except ActionFailed as error:
+            message = "failed"
             problems.extend(
                 Problem(problem.code, f"{alias}: {problem.message}", problem.fix)
                 for problem in error.problems
             )
+        else:
+            if not ctx.json:
+                output.out(f"{alias}: {message}")
+        routes.append({"alias": alias, "result": message})
+    data = {"routes": routes}
     if problems:
-        raise ActionFailed(problems)
+        raise ActionFailed(problems, data=data if ctx.json else None)
+    return data
 
 
 def _has_control_path(settings: str) -> bool:
@@ -100,21 +110,35 @@ def _ssh(
     *options: str,
     timeout: float = 5,
     capture: bool = True,
+    stdout: TextIO | None = None,
     check: bool = False,
 ) -> CompletedProcess[str]:
     argv, _ = ssh_command([*options, "--", alias], env)
-    return run(argv, env=env, timeout=timeout, capture=capture, check=check)
+    return run(
+        argv, env=env, timeout=timeout, capture=capture, stdout=stdout, check=check
+    )
 
 
-def _configured(env: Mapping[str, str], alias: str) -> bool:
-    return _has_control_path(_ssh(env, alias, "-G", check=True).stdout)
+def _configured(env: Mapping[str, str], alias: str, *options: str) -> bool:
+    return _has_control_path(_ssh(env, alias, "-G", *options, check=True).stdout)
 
 
-def _up(env: Mapping[str, str], alias: str) -> str:
-    if _ssh(env, alias, "-O", "check").returncode == 0:
+def _up(env: Mapping[str, str], alias: str, *, options: tuple[str, ...] = ()) -> str:
+    if _ssh(env, alias, "-O", "check", *options).returncode == 0:
         return "already up"
     # A background master can keep captured pipes open after SSH returns.
-    _ssh(env, alias, "-M", "-N", "-f", timeout=180, capture=False, check=True)
+    _ssh(
+        env,
+        alias,
+        "-M",
+        "-N",
+        "-f",
+        *options,
+        timeout=180,
+        capture=False,
+        stdout=output.relay_stream(),
+        check=True,
+    )
     return "opened"
 
 

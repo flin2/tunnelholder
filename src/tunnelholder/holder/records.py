@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from ipaddress import AddressValueError, IPv4Address
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from .. import paths
 from ..errors import ActionFailed, Problem
@@ -31,8 +31,8 @@ class HelperIdentity(TypedDict):
 
 
 class TunnelRecord(TypedDict):
-    record: Literal[1, 2]
-    interface_version: Literal[1, 2]
+    record: Literal[1, 2, 3]
+    interface_version: Literal[1, 2, 3]
     name: str
     definition: dict[str, Any]
     pid: int
@@ -46,8 +46,10 @@ class TunnelRecord(TypedDict):
     mode: Literal["system", "namespace"]
     helper: HelperIdentity | None
     addresses: dict[str, builtins.list[str]] | None
+    request: NotRequired[str | None]
 
 
+_RECORD_VERSION = 3
 _SYSTEM_FIELDS = {"mode": "system", "helper": None, "addresses": None}
 
 
@@ -91,12 +93,17 @@ def _io_error(path: Path, error: OSError) -> ActionFailed:
     )
 
 
-def _check_record(value: object, path: Path, *, version: int = 2) -> None:
-    if not isinstance(value, dict) or value.keys() != TunnelRecord.__required_keys__:
+def _check_record(value: object, path: Path, *, version: int = _RECORD_VERSION) -> None:
+    fields = TunnelRecord.__required_keys__
+    if version == _RECORD_VERSION:
+        fields = fields | {"request"}
+    if not isinstance(value, dict):
         raise _invalid(path, "unexpected fields")
     for key in ("record", "interface_version"):
-        if type(value[key]) is not int or value[key] != version:
+        if type(value.get(key)) is not int or value[key] != version:
             raise _invalid(path, f"unknown {key} version")
+    if value.keys() != fields:
+        raise _invalid(path, "unexpected fields")
     for key in (
         "name",
         "pid_start",
@@ -110,6 +117,15 @@ def _check_record(value: object, path: Path, *, version: int = 2) -> None:
             raise _invalid(path, f"invalid {key}")
     if value["name"] != path.stem or not isinstance(value["definition"], dict):
         raise _invalid(path, "invalid name or definition")
+    if version == _RECORD_VERSION:
+        request = value["request"]
+        if value["definition"].get("kind") == "openvpn":
+            if not isinstance(request, str) or not re.fullmatch(
+                r"[0-9a-f]{24}", request
+            ):
+                raise _invalid(path, "invalid request ID")
+        elif request is not None:
+            raise _invalid(path, "invalid request ID")
     if (
         type(value["pid"]) is not int
         or value["pid"] <= 0
@@ -202,15 +218,13 @@ def _read(path: Path) -> TunnelRecord | None:
         raise _io_error(path, error) from error
     except (ValueError, RecursionError) as error:
         raise _invalid(path, "invalid JSON") from error
-    if (
-        isinstance(value, dict)
-        and type(value.get("record")) is int
-        and value["record"] == 1
-    ):
-        if value.keys() != TunnelRecord.__required_keys__ - _SYSTEM_FIELDS.keys():
-            raise _invalid(path, "unexpected fields")
-        value.update(_SYSTEM_FIELDS)
-        _check_record(value, path, version=1)
+    version = value.get("record") if isinstance(value, dict) else None
+    if type(version) is int and version in (1, 2):
+        if version == 1:
+            if value.keys() != TunnelRecord.__required_keys__ - _SYSTEM_FIELDS.keys():
+                raise _invalid(path, "unexpected fields")
+            value.update(_SYSTEM_FIELDS)
+        _check_record(value, path, version=version)
     else:
         _check_record(value, path)
     return value
@@ -308,13 +322,17 @@ def _read_process(process_fd: int, name: str) -> bytes:
         return stream.read()
 
 
-def _start_time(process_fd: int) -> str:
+def _process_stat(process_fd: int) -> tuple[str, bytes]:
     # Start at the final ')' because comm can contain spaces and parentheses.
     _, closing, tail = _read_process(process_fd, "stat").rpartition(b")")
     fields = tail.split()
     if not closing or len(fields) < 20 or not fields[19].isdigit():
         raise ValueError("invalid process stat")
-    return fields[19].decode("ascii")
+    return fields[19].decode("ascii"), fields[0]
+
+
+def _start_time(process_fd: int) -> str:
+    return _process_stat(process_fd)[0]
 
 
 def make_record(
@@ -330,9 +348,10 @@ def make_record(
     mode: Literal["system", "namespace"] = "system",
     helper: HelperIdentity | None = None,
     addresses: dict[str, builtins.list[str]] | None = None,
+    request: str | None = None,
     env: Mapping[str, str] = os.environ,
 ) -> TunnelRecord:
-    """Build a version 2 record from the sent definition and observed process."""
+    """Build a version 3 record from the sent definition and observed process."""
     if type(pid) is not int or pid <= 0:
         raise ActionFailed(Problem("process-id", "Expected a positive process ID."))
     process = paths.proc_root(env) / str(pid)
@@ -354,8 +373,8 @@ def make_record(
         ) from error
     connection = env.get("SSH_CONNECTION", "").split(maxsplit=1)
     return {
-        "record": 2,
-        "interface_version": 2,
+        "record": _RECORD_VERSION,
+        "interface_version": _RECORD_VERSION,
         "name": definition["name"],
         "definition": definition,
         "pid": pid,
@@ -373,6 +392,7 @@ def make_record(
         "mode": mode,
         "helper": helper,
         "addresses": addresses,
+        "request": request,
     }
 
 
@@ -387,9 +407,33 @@ def _option_matches(argv: builtins.list[str], flag: str, expected: str) -> bool:
     return values == [expected]
 
 
+def _openvpn_identity_matches(
+    fd: int, argv: builtins.list[str], record: TunnelRecord
+) -> bool:
+    args = argv[1:]
+    if not (
+        _option_matches(args, "--writepid", record["pid_file"])
+        and _option_matches(args, "--dev", record["interface"])
+    ):
+        return False
+    executable = record["executable"]
+    try:
+        target = os.readlink("exe", dir_fd=fd)
+    except PermissionError:
+        return (
+            record["mode"] == "system"
+            and os.fstat(fd).st_uid == 0
+            and argv[0] == executable
+            and _read_process(fd, "comm").removesuffix(b"\n") == b"openvpn"
+        )
+    return target in (executable, executable + " (deleted)")
+
+
 def _identity_matches(fd: int, process: Path, record: TunnelRecord) -> bool:
     cmdline = _read_process(fd, "cmdline")
     argv = os.fsdecode(cmdline).removesuffix("\0").split("\0")
+    if record["definition"].get("kind") == "openvpn":
+        return _openvpn_identity_matches(fd, argv, record)
     args = argv[1:]
     if not _option_matches(args, "--pid-file", record["pid_file"]):
         return False
@@ -451,7 +495,11 @@ def match(record: TunnelRecord, env: Mapping[str, str] = os.environ) -> Match:
             identity_matches = _identity_matches(fd, process, record)
         except (OSError, ValueError, RuntimeError):
             identity_matches = False
-        if _start_time(fd) != start:
+        # A zombie retains its start time but no longer has a command line.
+        current, state = _process_stat(fd)
+        if current != start or (
+            state == b"Z" and record["definition"].get("kind") == "openvpn"
+        ):
             return Match("gone")
         return Match("running") if identity_matches else mismatch
     except ProcessLookupError:

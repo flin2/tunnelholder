@@ -8,7 +8,8 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
 from .. import output, paths
-from ..errors import ActionFailed, Problem
+from ..errors import ActionFailed, ConfigError, Problem
+from ..tunnel import ovpn
 from . import schema
 from .model import Config
 
@@ -69,6 +70,10 @@ def _write_failure(path: Path, error: Exception) -> ActionFailed:
 
 def check(ctx: "Context") -> dict[str, str]:
     path = paths.config_path(ctx.env)
+    for tunnel in ctx.config.tunnels.values():
+        if tunnel.kind == "openvpn":
+            assert tunnel.config is not None
+            ovpn.read_profile(tunnel.config)
     output.note(f"Configuration is valid at {path}.")
     return {"path": str(path)}
 
@@ -79,9 +84,22 @@ def show(ctx: "Context") -> None:
 
 def path(ctx: "Context") -> dict[str, str | bool]:
     config_path = paths.config_path(ctx.env)
-    exists = config_path.exists()
-    output.out(f"{config_path} ({'exists' if exists else 'missing'})")
-    return {"path": str(config_path), "exists": exists}
+    if ctx.json:
+        # Path.exists() can hide permission errors as a missing file.
+        try:
+            config_path.stat()
+        except FileNotFoundError:
+            exists = False
+        except OSError as error:
+            reason = error.strerror or str(error)
+            message = f"{config_path}: cannot read configuration: {reason}"
+            raise ConfigError(Problem(schema.CONFIG_READ, message)) from error
+        else:
+            exists = True
+    else:
+        exists = config_path.exists()
+        output.out(f"{config_path} ({'exists' if exists else 'missing'})")
+    return {"path": str(config_path.absolute()), "exists": exists}
 
 
 def _toml_value(value: str | bool | int | tuple[str, ...]) -> str:

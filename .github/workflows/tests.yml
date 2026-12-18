@@ -20,7 +20,7 @@ jobs:
       matrix:
         runner: ${{ fromJSON(vars.TESTS_RUNS_ON || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       TUNNELHOLDER_TEST_BASE: /tmp
     steps:

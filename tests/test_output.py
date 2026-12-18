@@ -63,7 +63,7 @@ def human_success(ctx):
 
 
 PROTOCOL_REPLY = {
-    "interface": 2,
+    "interface": 3,
     "ready": False,
     "problems": [{"code": "fault", "message": "failed", "fix": "Try again."}],
 }

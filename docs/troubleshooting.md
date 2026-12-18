@@ -10,11 +10,17 @@ A client session with a different absolute `XDG_CONFIG_HOME`, such as a remote d
 
 ### "Run this command from a client with a desktop."
 
-On a Linux client, open a graphical terminal with `DISPLAY` or `WAYLAND_DISPLAY` set and [start the VPN again](tunnels.md#start-a-vpn). This applies to a Linux client using a separate holder as well.
+On a Linux client, open a graphical terminal with `DISPLAY` or `WAYLAND_DISPLAY` set and [start the VPN again](tunnels.md#start-a-vpn). This applies to AnyConnect and GlobalProtect on Linux, including clients using a separate holder. OpenVPN uses the terminal without a display.
 
 ### "Cannot ask holder 'office' (exit 255)."
 
 On the client, test the management SSH target with the hostname command from [Existing Linux holder](holders.md#prepare-the-holder). If the holder is a Lima guest, check `th holder status vm` and start it if it is stopped. Retry the VPN from the client once management access works.
+
+### "Lima holder 'vm' has no usable /dev/net/tun for VPNs."
+
+If no destination uses a VPN on this guest, [add a destination](configuration.md#add-a-destination) with the VPN's name in `tunnel` and the guest's name in `routes` first. A tunnel's `extra_hosts` alone do not trigger VPN setup.
+
+Run `th holder provision vm` from the Mac with your holder's name, then retry the VPN start. Provisioning prepares the guest's TUN device and loads its kernel module at boot. A new VPN launch checks the device before asking for credentials or opening the sign-in window.
 
 ### "VPN tunnel 'campus' routes no hosts through 'vm'."
 
@@ -22,25 +28,29 @@ On the client, set a destination to use `tunnel = "campus"` and `routes = ["vm"]
 
 ### "Cannot resolve 'login.example.edu' to IPv4 on the holder."
 
-The holder looks up each routed name before sign-in, so the name must resolve without the VPN. Check the name in the destination's `host` or the tunnel's `extra_hosts`. On the holder, check whether it can resolve the configured hostname. For a namespace-mode holder with `getent` installed, use `getent ahostsv4 login.example.edu`. For a holder with `dig`, use the lookup below. Expect at least one IPv4 address.
+Check the spelling in the destination's `host` or the tunnel's `extra_hosts`. OpenVPN and namespace-mode VPNs need each name to resolve to IPv4 on the holder before sign-in. For system-mode AnyConnect and GlobalProtect, check that the holder has the build that supports [VPN-only hostnames](tunnels.md#vpn-only-hostnames). The VPN login endpoint must already be reachable.
 
-```sh
-dig +short login.example.edu A
-```
+Check the holder's normal resolver with `getent ahostsv4 login.example.edu` where available. For a Lima guest named `vm`, use `ssh vm` to open a guest shell. You can check DNS directly with `dig +short login.example.edu A`. A direct DNS lookup bypasses any entry in `/etc/hosts`.
 
-If the holder is a Lima guest named `vm`, use `ssh vm` from the Mac to open its shell for this check.
+If the holder needs an IPv4 address, ask your administrator for it and put it in the client's configuration as the destination's `host` or `extra_hosts` entry. Run `th config check` on the client. If you installed the aliases, run `th ssh install` again. If you use a separate file, [render it again](ssh.md#use-aliases-without-installing-them). Retry the VPN start.
 
-If the name resolves only inside the VPN, use the server's IPv4 address in its place: in the client's configuration, set the destination's `host`, or the `extra_hosts` entry, to that address, which your administrator can give you. The alias, route and port probe then use the address. On the client, run `th config check`. If you installed the aliases, run `th ssh install` again. If you use a separate file, [render it again](ssh.md#use-aliases-without-installing-them).
+### "Cannot resolve 'login.example.edu' using VPN DNS."
 
-Once each routed name resolves on the holder or is an address, retry the VPN start from your client.
+This can occur after a successful system-mode AnyConnect or GlobalProtect sign-in. Read the reason in the message. If the VPN supplies no IPv4 DNS server, its server times out or it has no usable IPv4 answer, confirm the exact configured name with your VPN administrator. Use the numeric IPv4 steps above if the administrator can supply the address.
+
+A timeout can have several causes. On Linux, strict reverse-path filtering can drop VPN DNS replies if the holder routes traffic to the server through another interface. An updated holder uses temporary routes where possible to let those replies through. [VPN-only hostnames](tunnels.md#vpn-only-hostnames)
+
+If the error names a conflicting route or hosts-file entry, check which tunnel or service uses that address or name before retrying. [Check for a conflicting host route](#interface-th-campus-already-exists-without-a-matching-record-for-campus-or-loginexampleedu-1920210-already-routes-through-th-lab)
+
+If a replacement reports that the previous tunnel was stopped, check its current status before reconnecting. If a cleanup error appears or the normal resolver still returns a VPN-only name after stop, [check the holder for stale entries](#temporary-vpn-hostname-entries-remain-after-stop).
 
 ### "Interface 'th-campus' already exists without a matching record for 'campus'." or "login.example.edu (192.0.2.10) already routes through 'th-lab'."
 
-Check which VPN owns the interface and host route. On the client, run `th tunnel status campus` and `th tunnel status lab`. If you intended to use both tunnels, give them distinct interfaces and separate their routed hosts. Edit the destination assignments or `extra_hosts`, run `th config check` and replace the affected running tunnel before starting the other one. If TunnelHolder cannot identify the existing interface, inspect it on the holder before changing routes.
+Check which VPN owns the interface and host route. On the client, run `th tunnel status campus` and `th tunnel status lab`. If you intended to use both tunnels, give them distinct interfaces and separate their routed hosts. Edit the destination assignments or `extra_hosts`, run `th config check` and [renew the affected running tunnel](tunnels.md#renew-a-vpn-or-restore-a-route) before starting the other one. For an OpenVPN host route, see [route conflicts](#route-conflict). If TunnelHolder cannot identify the existing interface, inspect it on the holder before changing routes.
 
 ### "Sudo failed. Nothing was changed." or "The holder did not become ready for login."
 
-If the terminal asks for a password, use the holder account's password. If you finished signing in and then saw the sudo error, the holder's sudo authorization may have expired during login. Retry from the client and complete sign-in within the authorization window. If readiness still fails, run `th doctor` on the client and check any preceding message.
+If the terminal asks for a password, use the holder account's password. If you finished signing in and then saw the sudo error, the holder's sudo authorization may have expired during login. For OpenVPN, see [the required authorization window and cleanup steps](tunnels.md#openvpn-start-and-sudo). Retry from the client and complete sign-in within the authorization window. If readiness still fails, run `th doctor` on the client and check any preceding message.
 
 On an existing holder in system mode, open a shell under the management account and confirm that sudo can validate that account.
 
@@ -56,7 +66,7 @@ On the client, run `th doctor` if the sign-in window never opened. For GlobalPro
 
 ### "The login window was closed." or "Tunnel start interrupted."
 
-Run `th tunnel status campus` on the client. If you cancelled before submitting a valid result, a previously running VPN stays up. To try again, [start or renew the VPN](tunnels.md#renew-a-vpn-or-restore-a-route) and finish sign-in before closing the window.
+Run `th tunnel status campus` on the client. For AnyConnect or GlobalProtect, cancelling before submitting a valid login result leaves a previously running tunnel up. To try again, [start or renew the VPN](tunnels.md#renew-a-vpn-or-restore-a-route) and finish sign-in before closing the window.
 
 ### "Timed out waiting for the login result.", "Timed out sending the login result." or "Could not send the login result."
 
@@ -76,9 +86,15 @@ Review the failing address or interface in the message and check the holder's or
 ip -4 route show default
 ```
 
+If a system-mode AnyConnect or GlobalProtect start reports `Cannot safely install the VPN gateway route.`, check for other active VPNs. A VPN that exited without disconnecting may have left a host route to its gateway on the holder's uplink. A tunnel stop can clear its temporary hostname entries while leaving a route of unknown ownership in place. Ask the holder administrator to inspect the exact gateway route before retrying.
+
 ### "has a process identity mismatch", "Could not stop" or "remains without a matching tunnel process"
 
 On the holder, inspect the process, interface or record named in the message before changing anything. On the client, use `th tunnel status campus` to see what TunnelHolder can verify. If replacement reports that the previous tunnel was stopped, check the current state before trying to connect again.
+
+### Temporary VPN hostname entries remain after stop
+
+A crash or failed cleanup can leave stale entries on the holder. From the client, check `th tunnel status campus --on vm` and retry `th tunnel down campus --on vm` for the affected holder and tunnel. On the holder, check whether its normal resolver still returns the address and whether a TunnelHolder entry for that name remains in `/etc/hosts`. If stop still reports a cleanup failure or the entry remains for a tunnel that is down, give the administrator the exact cleanup error and entry to inspect before retrying the start.
 
 ## Namespace-mode VPN and relay
 
@@ -126,7 +142,7 @@ The relay alias requires a namespace-mode VPN. If you intended to use namespace 
 
 ### "Host 'login.example.edu' is not carried by tunnel 'campus'."
 
-The relay could not find the host in the running tunnel's host list. On the client, confirm the host is configured for this tunnel and holder. After saving and checking the configuration, replace the tunnel from the client and complete sign-in. Then retry the alias.
+The relay could not find the host in the running tunnel's host list. On the client, confirm the host is configured for this tunnel and holder. After saving and checking the configuration, [restart OpenVPN with down and up](tunnels.md#recover-or-restart-openvpn). For AnyConnect or GlobalProtect, replace the tunnel from the client with the command below. Complete sign-in, then retry the alias.
 
 ```sh
 th tunnel up campus --on office --replace
@@ -138,7 +154,7 @@ The namespace helper exited during the relay connection. Check `th tunnel status
 
 ### "Cannot connect to login.example.edu:22 through tunnel 'campus'."
 
-The relay could not reach the destination port at any IPv4 address recorded for the host when the VPN started. From the client, check `th tunnel status campus` and `th check cluster-office --no-login`. If the host's IPv4 address changed, replace the VPN with `th tunnel up campus --on office --replace` to resolve the name again.
+The relay could not reach the destination port at any IPv4 address recorded for the host when the VPN started. From the client, check `th tunnel status campus` and `th check cluster-office --no-login`. If the host's IPv4 address changed, [restart OpenVPN with down and up](tunnels.md#recover-or-restart-openvpn) or replace an AnyConnect or GlobalProtect VPN with `th tunnel up campus --on office --replace` to resolve the name again.
 
 ### Invalid relay arguments
 
@@ -166,15 +182,19 @@ For an unsafe legacy renegotiation error, set `legacy_tls = true` in the GlobalP
 
 ### "Could not start 'NAME' on 'HOLDER' (exit N)."
 
-TunnelHolder prints this when the holder session ended without a message of its own, for example when `ssh` exits with status 255 because the connection to the holder failed or dropped. `ssh` prints its own line above it. On the client, run `th holder status vm` to confirm the holder is reachable and `th tunnel status campus` to see whether a tunnel is still running. If OpenConnect started and then exited, check its log on the holder.
+TunnelHolder prints this when the holder session ended without a message of its own, for example when `ssh` exits with status 255 because the connection to the holder failed or dropped. `ssh` prints its own line above it. On the client, run `th holder status vm` to confirm the holder is reachable and `th tunnel status campus` to see whether a tunnel is still running. If the VPN process started and then exited, check its log on the holder.
 
 ### "Tunnel 'campus' is degraded. No TCP response from"
 
 Check the destination address and port using the steps below. The VPN can still carry traffic for other hosts.
 
+### TCP answers but the VPN is degraded
+
+A system-mode VPN routes the IPv4 addresses the holder found at startup. If DNS returns a different address later, the port may answer over the holder's ordinary connection. Before connecting, run `th tunnel status campus` with your tunnel name and confirm that the tunnel is `up` and the destination uses its interface. A passing check does not refresh routes or determine which address a later connection will use. If the address changed, [restart OpenVPN](tunnels.md#recover-or-restart-openvpn) or [renew AnyConnect or GlobalProtect](tunnels.md#renew-a-vpn-or-restore-a-route) and check again.
+
 ### The destination port times out
 
-From the client, check `th tunnel status campus`. If the VPN is up but cannot reach a destination, run `th doctor`. Check that the VPN was started with that destination configured. In namespace mode, use the [relay connectivity check](#cannot-connect-to-loginexampleedu22-through-tunnel-campus) from the client. In system mode, check that `dig` is available on the holder. On a Debian-family system-mode holder, install it there if needed.
+From the client, check `th tunnel status campus`. If the VPN is up but cannot reach a destination, run `th doctor`. Check that the VPN was started with that destination configured. In namespace mode, use the [relay connectivity check](#cannot-connect-to-loginexampleedu22-through-tunnel-campus) from the client. For AnyConnect or GlobalProtect in system mode, check that `dig` is available on the holder. On a Debian-family system-mode holder, install it there if needed.
 
 ```sh
 sudo apt install bind9-dnsutils
@@ -182,11 +202,128 @@ sudo apt install bind9-dnsutils
 
 For a managed Lima holder, run `th holder provision vm` from the Mac instead. After fixing the dependency or restoring the uplink, follow [VPN renewal and recovery](tunnels.md#renew-a-vpn-or-restore-a-route) to renew the VPN and reach the destination.
 
+## OpenVPN
+
+### `openvpn-config`
+
+A profile or a referenced file could not be read, or the profile contains a directive TunnelHolder cannot use. On the client, open the reported path and check the named line. Keep the original as a backup and edit a copy, then point the tunnel's `config` at the copy. Remove local scripts, plugins, DNS and route settings that the error identifies. Add intended hosts as destinations or `extra_hosts`. Replace the entire `auth-user-pass FILE` line or inline `<auth-user-pass>` block with just `auth-user-pass` to use terminal prompts or a password command. If a file needs an unsupported feature or fails after these changes, ask the provider or administrator for a compatible client profile. Rerun `th config check` before retrying. [OpenVPN profile checks](configuration.md#openvpn-file)
+
+### `password-command`
+
+The command could not run, exited unsuccessfully or did not return a usable first line. On the client, verify the executable, arguments and password-store entry in the tunnel's configuration. Check the command in a private terminal because it may print the password. If a background lookup fails, verify that the store can be queried without a prompt in the helper's environment. To type the password instead, remove `password_command`, run `th config check` and start the tunnel again. [Password command setup](tunnels.md#use-a-password-command-or-a-one-time-code)
+
+### `no-terminal`
+
+Run the same start from a terminal on the client. With a profile that requires only a username and password, `user` and a working `password_command` can avoid the prompts. If the file uses a static challenge, answer its one-time-code prompt in the terminal even if both settings are present.
+
+### `vpn-auth-failed` or `AUTH_FAILED`
+
+Check that you are using the provider's service username and service password when it issues them. For NordVPN, follow the [service credential steps](tunnels.md#openvpn). If the profile asks for a code, check that it is current and enter it once. Start the tunnel from the client after correcting the credentials. If `AUTH_FAILED` appears later in the holder's OpenVPN log, check `th tunnel status vpn` on the client. A server can refuse an expired code or session token. If the tunnel is still running, follow [password helper recovery](tunnels.md#recover-or-restart-openvpn). If it is down, start it again.
+
+### `connect-timeout`
+
+Read the OpenVPN log at the holder path printed in the error. Check that the holder can reach the profile's VPN servers over its uplink using the configured port and transport. On the client, run `th tunnel status vpn` to check whether cleanup completed. If it still shows the tunnel or the start reported a cleanup error, follow [the sudo and cleanup steps](tunnels.md#openvpn-start-and-sudo). Retry from the client once the server is reachable.
+
+### `route-loop`
+
+A configured destination or `extra_hosts` entry resolves to the address of a VPN server. A system-mode route for that address would send OpenVPN's own connection into the tunnel. On the client, remove that address from the hosts the tunnel routes, choose a different destination address or use [namespace mode](holders.md#linux-holder-without-root), which keeps the VPN server's connection outside the namespace. Run `th config check` after editing and retry.
+
+### `route-conflict`
+
+OpenVPN in system mode refuses a conflicting existing route and preserves any preexisting /32 host route. The message may say an address `already has a host route` or `already routes through` another interface. On the holder, inspect the exact route, substituting the address from the error. The first command prints an existing /32 route if present. The second shows the effective route.
+
+```sh
+ip -4 route show 192.0.2.10/32
+ip -4 route get 192.0.2.10
+```
+
+If another TunnelHolder tunnel owns the route and its users are ready to disconnect, stop that tunnel from the client with `th tunnel down NAME --on HOLDER`. Check the route again before retrying. For a route you need to keep, use a different destination address, a different holder or [namespace mode](holders.md#linux-holder-without-root). Ask the holder administrator if the route's purpose is unclear.
+
+### `openvpn-version`
+
+Run `th doctor` on the client to check the holder's OpenVPN version. If a start fails with `openvpn-version`, the error shows both the version and the executable path. TunnelHolder needs OpenVPN 2.6 or newer. These older repositories need a newer package.
+
+| Holder system | Default version | Where to get a compatible version |
+| --- | --- | --- |
+| Ubuntu 22.04 | 2.5.11 | Ubuntu's `jammy-backports`, where enabled |
+| EPEL 8 | 2.4.x | A distribution-compatible package from your administrator or a newer holder |
+| EPEL 9 | 2.5.11 | A distribution-compatible package from your administrator or a newer holder |
+
+On an Ubuntu 22.04 system-mode holder with `jammy-backports` enabled, install from it. Check that the selected executable now reports at least 2.6.
+
+```sh
+sudo apt install -t jammy-backports openvpn
+/usr/sbin/openvpn --version
+```
+
+System mode searches `/usr/sbin`, `/usr/local/sbin` and `/usr/bin` before `PATH`. Replace or upgrade an older system package with a compatible one for that release. In namespace mode only, an [OpenVPN copy under `~/.local/bin`](holders.md#find-or-install-openvpn) takes priority over the system paths. After installation, rerun `th doctor` from the client and retry the start once it finds a compatible version.
+
+### `openvpn-replace`
+
+A running OpenVPN tunnel refuses `--replace`. OpenVPN checks the login after launch. Close destination sessions, then [stop and start it from the client](tunnels.md#recover-or-restart-openvpn).
+
+### An older `cipher` setting causes a TLS or data cipher error
+
+Check the holder's OpenVPN log for a cipher negotiation error. Get a current profile from the provider first. If the administrator confirms that the server uses a legacy static cipher without negotiation, set `data-ciphers-fallback` to that confirmed cipher in a copy of the client profile. A legacy `cipher` line alone may not select it in OpenVPN 2.6. Keep server certificate and name verification enabled. On the client, point the tunnel's `config` at the copy, run `th config check` and restart the tunnel. [OpenVPN 2.6 manual on data ciphers](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual.html)
+
 ## VM and uplink
 
 ### Management SSH works after suspend, but the guest cannot reach the Internet
 
-On the guest, check the default route, IPv4 name resolution and access to a known HTTPS host. If the guest uses NetworkManager, find the WAN profile with `nmcli connection show --active` and reactivate it with `sudo nmcli connection up "WAN-PROFILE"` after substituting its name. Check the default route and Internet access again, then check the tunnel from the client.
+For a managed Lima guest, follow [Restore a managed Lima guest after sleep](#restore-a-managed-lima-guest-after-sleep).
+
+On other guests, check the default route, IPv4 name resolution and access to a known HTTPS host. If the guest uses NetworkManager, find the WAN profile with `nmcli connection show --active` and reactivate it with `sudo nmcli connection up "WAN-PROFILE"` after substituting its name. Check the default route and Internet access again, then check the tunnel from the client.
+
+### Restore a managed Lima guest after sleep
+
+After sleep or a Wi-Fi change, the management SSH alias can still work while a [manual Wi-Fi bridge](holders.md#nat-and-a-manual-wi-fi-bridge) holds its old IPv4 address, default route and DNS. Tailscale can report `Running` alongside sign-in or control errors, or show an IPv6 error as its last failure. The steps use the [full example](../examples/config.toml). Substitute your holder, tunnel, destination alias and actual guest interface names.
+
+1. From the Mac, verify the holder, note the Mac's UTC time and open the management shell.
+
+   ```sh
+   th holder status vm
+   date -u
+   ssh vm
+   ```
+
+   In the guest, compare the clock with the Mac and check the addresses, IPv4 default routes, DNS and gateway neighbors against the expected uplink. Compare a manual bridge's address and gateway with the Mac's current Wi-Fi network. Look for a subnet from the previous network or a gateway neighbor that stays `FAILED` or `INCOMPLETE` while DNS or IPv4 connectivity also fails. Treat a missed ping as one clue alongside these checks.
+
+   ```sh
+   date -u
+   ip -4 addr show
+   ip -4 route show default
+   cat /etc/resolv.conf
+   ip -4 neigh show
+   ```
+
+   Finish time-sensitive work before restoring connectivity or requesting fresh measurements. The guest clock can jump forward or backward automatically.
+
+2. If you confirm that the manual bridge is stale or blocked and VZ NAT is available as a healthy fallback, release only the bridge's IPv4 lease to preserve working IPv6 connectivity. NAT traffic can follow the Mac's VPN and network policy.
+
+   - If you enabled [automatic bridge recovery](holders.md#automatic-bridge-fallback-and-recovery) and want to keep the bridge lease released, run `sudo rc-service tunnelholder-bridge stop` in the guest first.
+   - Keep the loopback management connection open. In this example, run `sudo dhcpcd -4 -k lima1` inside the guest and verify that the preferred IPv4 default now uses `lima0`.
+   - Use `curl -4` with a known HTTPS URL to check DNS and IPv4 connectivity. A certificate date error after connecting can point to the guest clock.
+   - To try bridging again on a network where it is permitted, run `sudo dhcpcd -n lima1` in the guest to refresh all configured protocols, then recheck routing and DNS. This lets the guest learn new IPv6 prefixes.
+
+3. Once network access is working, check the guest clock.
+
+   - For an older guest, [upgrade the clients that use it](holders.md#update-holders-after-a-client-upgrade), then run `th holder provision vm` on the Mac to apply the clock policy, even if chrony is already installed.
+   - If chronyd fails to restart during provisioning, fix the reported error and run `th holder provision vm` again on the Mac. This retries the restart and checks the service status.
+   - In the guest, look for a selected source marked `*` in `sudo chronyc sources` and a recent reference time and normal leap status in `sudo chronyc tracking`. Compare `date -u` on the guest and Mac.
+   - If the clock is still off or the readings are stale, run `sudo chronyc burst 4/4` in the guest. Wait a few seconds, then repeat the source, tracking and UTC checks.
+   - Consider a reset only if connectivity works, the Mac confirms a large UTC error and invalid pre-sleep measurements still prevent synchronization. Look for fresh offsets consistent with that error alongside stale readings.
+     - Run `sudo chronyc reset sources` to discard measurement history. This temporarily leaves chronyd unsynchronized.
+     - Run `sudo chronyc burst 4/4` again, wait a few seconds and repeat the checks. Selecting a reliable source can take longer.
+   - If a fresh, selected source and normal leap status confirm synchronization but the clock is still far off, check that `System time` in tracking shows a remaining correction consistent with the Mac's UTC. Only then run `sudo chronyc makestep` once to apply that correction and repeat the checks.
+
+4. In a Mac terminal, check the tunnel and destination.
+
+   ```sh
+   th tunnel status tailnet
+   th check office-vm --no-login
+   ```
+
+   If Tailscale still cannot reach its control server after the network and clock recover, restart it as a last resort with `sudo rc-service tailscale restart` in the guest. This interrupts tailnet sessions. Repeat both client checks once the service is back up.
 
 ### A bridged VM rejects the saved network interface
 
@@ -218,11 +355,13 @@ ssh -S none -o ControlMaster=no vm true
 
 ### "Tailscale did not become ready." or the holder needs enrollment
 
+If this follows sleep or a network change on managed Lima, [check the guest's uplink and clock](#restore-a-managed-lima-guest-after-sleep) first.
+
 For a managed Lima VM, run `th tunnel up tailnet --on vm` from the client and follow the enrollment or approval prompt if one appears. If you manage the existing holder, check `tailscale status` on that holder. On a Debian-family holder with a stopped daemon, run `sudo systemctl restart tailscaled` on the holder. Follow the enrollment command printed by `th tunnel up tailnet --on office` if it needs a login. Check the intended route from the client using the configured alias, for example `th check office-vm --no-login`.
 
 ### Peers disappear after sleep or a network change
 
-On the client, run `th holder status vm`. Check the guest's default route and DNS from its shell over `ssh vm`. Restore its uplink, then check `th tunnel status tailnet` from the client before retrying enrollment or reopening a shared connection.
+On a managed Lima guest, follow [Restore a managed Lima guest after sleep](#restore-a-managed-lima-guest-after-sleep). For other holders, check the holder's default route and DNS, restore its uplink and check `th tunnel status tailnet` from the client before retrying enrollment or reopening a shared connection.
 
 ### The tailnet path is relayed or a transfer stalls
 

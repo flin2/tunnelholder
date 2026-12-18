@@ -30,6 +30,9 @@ class Tunnel:
     legacy_tls: bool | None = None
     device: str | None = None
     udp_port: int | None = None
+    config: str | None = None
+    password_command: tuple[str, ...] | None = None
+    credentials: str | None = None
 
 
 @dataclass(frozen=True)

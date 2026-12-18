@@ -47,6 +47,13 @@ def duration_seconds(duration: str) -> int:
     return int(Decimal(match[1])) * _SECONDS[match[2]]
 
 
+def _expand_path(value: str, env: Mapping[str, str]) -> str:
+    if value == "~" or value.startswith("~/"):
+        home = env["HOME"] if "HOME" in env else pwd.getpwuid(os.getuid()).pw_dir
+        return home if value == "~" else home.rstrip("/") + value[1:]
+    return value
+
+
 def _valid_host(value: str, *, ipv4: bool = True) -> bool:
     if not _HOST.fullmatch(value):
         return False
@@ -89,8 +96,17 @@ class _Validation:
 
         raise ConfigError(problem for _, problem in sorted(self.problems, key=offset))
 
-    def read_fields(self, table: str, scope: tuple[str, ...], raw: dict) -> dict:
+    def read_fields(
+        self,
+        table: str,
+        scope: tuple[str, ...],
+        raw: dict,
+        *,
+        fields: tuple[str, ...] | None = None,
+    ) -> dict:
         rows = schema.FIELDS_BY_TABLE[table]
+        if fields is not None:
+            rows = {field: rows[field] for field in fields}
         kind = raw.get("kind")
         if table in ("holder", "tunnel") and kind not in rows["kind"].allowed:
             kind = None
@@ -148,6 +164,27 @@ class _Validation:
                                 f"got {item!r}",
                             )
                 result[field] = tuple(values)
+            elif field == "password_command":
+                if not value:
+                    self.add(
+                        location,
+                        schema.INVALID_VALUE,
+                        "must have at least one argument",
+                    )
+                for index, item in enumerate(value, 1):
+                    if not isinstance(item, str):
+                        self.add(
+                            location,
+                            schema.INVALID_TYPE,
+                            f"item {index} must be a string",
+                        )
+                    elif not item or "\0" in item:
+                        self.add(
+                            location,
+                            schema.INVALID_VALUE,
+                            f"item {index} must be non-empty and free of NUL",
+                        )
+                result[field] = tuple(value)
             else:
                 self.check_value(location, field, value, kind)
                 result[field] = value
@@ -230,19 +267,24 @@ class _Validation:
                 "Define a Host with its Port in your own SSH configuration and "
                 'write that alias, such as ssh = "office-vm".',
             )
-        elif field == "file" and not (value == "~" or value.startswith(("/", "~/"))):
+        elif field in {"file", "config"} and not (
+            value == "~" or value.startswith(("/", "~/"))
+        ):
+            example = "~/.ssh/id_ed25519" if field == "file" else "~/vpn/office.ovpn"
             self.add(
                 location,
                 schema.INVALID_VALUE,
                 f"must be an absolute path or start with ~/, got {value!r}",
-                'Write the full path, such as file = "~/.ssh/id_ed25519".',
+                f'Write the full path, such as {field} = "{example}".',
             )
         elif field in {"user", "client_version"} and not _WORD.fullmatch(value):
+            message = "must be non-empty, without spaces or control characters"
+            if field != "user" or kind != "openvpn":
+                message += f", got {value!r}"
             self.add(
                 location,
                 schema.INVALID_VALUE,
-                f"must be non-empty, without spaces or control characters, "
-                f"got {value!r}",
+                message,
                 f"Correct {field} or remove it.",
             )
         elif field == "identity_agent" and not _AGENT.fullmatch(value):
@@ -576,11 +618,10 @@ def validate(raw: dict, path: Path, env: Mapping[str, str], source: str) -> Conf
     for name, tunnel in tunnels.items():
         if tunnel["kind"] in schema.VPN_KINDS:
             tunnel["interface"] = names.interface_name(name, tunnel.get("interface"))
+        if "config" in tunnel:
+            tunnel["config"] = _expand_path(tunnel["config"], env)
     for key in keys.values():
-        file = key["file"]
-        if file == "~" or file.startswith("~/"):
-            home = env["HOME"] if "HOME" in env else pwd.getpwuid(os.getuid()).pw_dir
-            key["file"] = home if file == "~" else home.rstrip("/") + file[1:]
+        key["file"] = _expand_path(key["file"], env)
 
     return Config(
         default_holder=default_holder,

@@ -4,11 +4,16 @@ import shutil
 import socket
 import subprocess
 import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
 from tunnelholder import __version__, paths
-from tunnelholder.holder import records
+from tunnelholder.config import load_config
+from tunnelholder.holder import interface, records
+from tunnelholder.sight import check, status
+from tunnelholder.tunnel import openconnect
 
 _GROUPS = (
     "aliases",
@@ -93,7 +98,13 @@ def assert_read_only(calls):
     yield
     for call in calls():
         program, args = call["program"], call["args"]
-        assert program not in {"sudo", "openconnect", "openconnect-sso", "gp-saml-gui"}
+        assert program not in {
+            "sudo",
+            "openconnect",
+            "openvpn",
+            "openconnect-sso",
+            "gp-saml-gui",
+        }
         assert program != "limactl" or "start" not in args
         assert program != "rc-service" or "start" not in args
         assert program != "tailscale" or "up" not in args
@@ -122,16 +133,21 @@ def listening_port():
         yield server.getsockname()[1]
 
 
-def _record(env, holder, hosts):
-    executable = (holder / "bin/openconnect").resolve()
+def _record(env, holder, hosts, *, kind="anyconnect"):
+    openvpn = kind == "openvpn"
+    program = "openvpn" if openvpn else "openconnect"
+    device_option, pid_option = (
+        ("--dev", "--writepid") if openvpn else ("--interface", "--pid-file")
+    )
+    executable = (holder / "bin" / program).resolve()
     pid_file = holder / "campus.pid"
     proc = holder / "proc/1000"
     proc.mkdir()
-    fields = ["1000", "(openconnect)", "S", *(["0"] * 18), "12345"]
+    fields = ["1000", f"({program})", "S", *(["0"] * 18), "12345"]
     (proc / "stat").write_text(" ".join(fields), encoding="ascii")
     (proc / "exe").symlink_to(executable)
     (proc / "cmdline").write_bytes(
-        f"{executable}\0--interface\0camp0\0--pid-file\0{pid_file}\0".encode()
+        f"{executable}\0{device_option}\0camp0\0{pid_option}\0{pid_file}\0".encode()
     )
     holder_env = {
         **env,
@@ -139,7 +155,7 @@ def _record(env, holder, hosts):
         "XDG_STATE_HOME": str(holder / ".local/state"),
     }
     record = records.make_record(
-        {"name": "campus", "hosts": hosts},
+        {"name": "campus", "hosts": hosts, "kind": kind},
         pid=1000,
         executable=executable,
         interface="camp0",
@@ -147,6 +163,7 @@ def _record(env, holder, hosts):
         log=holder / "campus.log",
         user="alice",
         client="test",
+        request="a" * 24 if openvpn else None,
         env=holder_env,
     )
     records.write(record, holder_env)
@@ -164,15 +181,21 @@ def vpn(th_env, run_th, state, loopback_holder, listening_port):
         default="dev eth0",
         running=True,
         routes=("vm",),
+        kind="anyconnect",
     ):
+        source = (
+            'config = "/example/provider.ovpn"'
+            if kind == "openvpn"
+            else 'server = "vpn.example.edu"'
+        )
         _configure(
             env,
             run_th,
             f"""
 {_LIMA}
 [tunnel.campus]
-kind = "anyconnect"
-server = "vpn.example.edu"
+kind = "{kind}"
+{source}
 interface = "camp0"
 
 [destination.cluster]
@@ -184,7 +207,7 @@ master = true
 """,
         )
         if running:
-            _record(env, holder, ["127.0.0.1"] if carried else ["127.0.0.2"])
+            _record(env, holder, ["127.0.0.1"] if carried else ["127.0.0.2"], kind=kind)
 
         def setup(data):
             data["instances"]["th-vm"] = {"status": "Running"}
@@ -332,6 +355,7 @@ def test_holder_interface_errors(
     assert len(_ssh_sessions(calls())) == 1
 
 
+@pytest.mark.parametrize("kind", ["anyconnect", "openvpn"])
 @pytest.mark.parametrize(
     ("changes", "code", "fix"),
     [
@@ -353,8 +377,10 @@ def test_holder_interface_errors(
         ),
     ],
 )
-def test_vpn_health_and_routing(run_th, calls, vpn, changes, code, fix):
-    vpn(**changes)
+def test_vpn_health_and_routing(run_th, calls, vpn, changes, code, fix, kind):
+    vpn(**changes, kind=kind)
+    if kind == "openvpn" and code != "tunnel-down":
+        fix = "Run th tunnel down campus --on vm, then th tunnel up campus --on vm."
     _check(run_th, failure=(code, fix))
     reports = [
         args for args in _ssh_sessions(calls()) if args[-1].endswith("agent report")
@@ -362,6 +388,103 @@ def test_vpn_health_and_routing(run_th, calls, vpn, changes, code, fix):
     assert len(reports) == (1 if code == "tunnel-down" else 2)
     commands = [call["args"] for call in calls() if call["program"] == "ip"]
     assert (["-4", "route", "show", "0.0.0.0/0"] in commands) is (code != "tunnel-down")
+
+
+@pytest.mark.parametrize("kind", ["openvpn", "anyconnect", "globalprotect"])
+@pytest.mark.parametrize("command", ["status", "check"])
+def test_system_vpn_probes_use_the_routed_addresses(th_env, monkeypatch, kind, command):
+    env, _ = th_env
+    host = "cluster.example.org"
+    vpn, uplink = "127.0.0.1", "127.0.0.2"
+    source = (
+        'config = "/example/provider.ovpn"'
+        if kind == "openvpn"
+        else 'server = "vpn.example.org"'
+    )
+    path = paths.config_path(env)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        f"""
+[holder.lab]
+kind = "local"
+[tunnel.campus]
+kind = "{kind}"
+{source}
+[destination.cluster]
+host = "{host}"
+tunnel = "campus"
+routes = ["lab"]
+""",
+        encoding="utf-8",
+    )
+    config = load_config(path, env=env)
+    entry = {
+        "name": "campus",
+        "mode": "system",
+        "process": "running",
+        "interface_present": True,
+        "record": {
+            "definition": {"kind": kind, "hosts": [host]},
+            "interface": "camp0",
+            "started": 1,
+        },
+    }
+    answers, attempted = [vpn, uplink], []
+
+    def session(config, holder, verb, *, payload=None, **options):
+        if verb == "hello":
+            assert command == "status"
+            assert options["timeout"] == 20
+            return 0, {"interface": interface.INTERFACE_VERSION}
+        assert verb == "report"
+        combined = payload["sections"] == ["routes", "probes"]
+        assert options["timeout"] == (40 if command == "check" and combined else 20)
+        body = json.loads(json.dumps(payload))
+        reply = {}
+        monkeypatch.setattr(interface, "_message", lambda *fields: body)
+        monkeypatch.setattr(interface, "_reply", reply.update)
+        interface.report(SimpleNamespace(env=env))
+        return 0, reply
+
+    def connect(endpoint, *, timeout):
+        attempted.append(endpoint)
+        if endpoint[0] == vpn:
+            raise ConnectionRefusedError
+        return nullcontext()
+
+    monkeypatch.setattr(interface, "run_session", session)
+    monkeypatch.setattr(interface, "report_tunnels", lambda *args: [entry])
+    monkeypatch.setattr(check, "_alias", lambda *args: "ok")
+    monkeypatch.setattr(check, "_holder", lambda *args: "ok")
+    monkeypatch.setattr(openconnect, "_addresses", lambda *args: (answers.pop(0),))
+    monkeypatch.setattr(openconnect, "_default_devices", lambda env: ["eth0"])
+    monkeypatch.setattr(
+        openconnect, "_route", lambda addr, env: "camp0" if addr == vpn else "eth0"
+    )
+    monkeypatch.setattr(socket, "create_connection", connect)
+
+    if command == "status":
+        data, _, observed = status.collect_status(config, env)
+        assert observed
+        assert data["tunnels"][0]["state"] == "degraded"
+        assert attempted == [(vpn, 22)]
+        return
+
+    def failure(addresses):
+        answers[:] = addresses
+        attempted.clear()
+        data, problems = check.inspect(config, env, [], no_login=True)
+        assert data["checks"][-1]["detail"] == "An earlier group failed."
+        return [p.code for p in problems]
+
+    assert failure([vpn, vpn]) == ["probe-failed"]
+    assert attempted == [(vpn, 22)]
+    assert failure([uplink]) == ["route-wrong-interface"]
+    assert not attempted
+    assert failure([vpn, uplink]) == ["route-wrong-interface"]
+    defaults = iter([["eth0"], ["camp0"]])
+    monkeypatch.setattr(openconnect, "_default_devices", lambda env: next(defaults))
+    assert failure([vpn, vpn]) == ["default-route-on-tunnel"]
 
 
 def test_healthy_vpn_checks_and_uses_the_real_routes_report(run_th, calls, vpn):

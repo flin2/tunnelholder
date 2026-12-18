@@ -1,27 +1,33 @@
 """Start, stop and observe OpenConnect tunnels on a holder."""
 
+import json
 import os
 import pwd
+import re
 import shlex
 import signal
 import socket
 import stat
 import subprocess
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
-from fcntl import LOCK_EX, flock
+from contextlib import ExitStack, contextmanager, nullcontext
+from fcntl import LOCK_EX, LOCK_NB, flock
+from functools import partial
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import BinaryIO
 
 from .. import names, output, paths, run
-from ..config.schema import VPN_KINDS
+from ..config.schema import OPENCONNECT_KINDS, VPN_KINDS
 from ..errors import ActionFailed, Problem
 from ..holder import records
-from . import login, netns
+from . import login, netns, vpn_dns, vpn_hook, vpn_hosts
+from .handoff import _POLL, _signals
 
 _TUNNEL_PREFIXES = ("tun", "vpn-", "tailscale", "th-")
+_TERM = (signal.SIGTERM,)
 _OPENCONNECT_DIRS = ("/usr/sbin", "/usr/local/sbin", "/usr/bin")
 _NAMESPACE_FIXES = {
     "userns-denied": "Ask an administrator to allow unprivileged user namespaces "
@@ -85,11 +91,13 @@ def _require_visible_proc(env: Env) -> None:
         ) from error
 
 
-def _ip(env: Env, *args: str, absent: tuple[bytes, ...] = ()) -> str:
+def _ip(
+    env: Env, *args: str, absent: tuple[bytes, ...] = (), timeout: float = 10
+) -> str:
     try:
         result = run.run(
             ["ip", *args],
-            timeout=10,
+            timeout=timeout,
             env={**env, "LC_ALL": "C"},
             check=False,
             text=False,
@@ -115,33 +123,36 @@ def _devices(text: str) -> Iterator[str]:
                 yield device
 
 
-def _route(address: str, env: Env) -> str | None:
-    return next(
-        _devices(
-            _ip(
-                env,
-                "route",
-                "get",
-                address,
-                absent=(
-                    b"network is unreachable",
-                    b"network unreachable",
-                    b"host is unreachable",
-                    b"host unreachable",
-                    b"no route to host",
-                ),
-            )
+def _route_details(address: str, env: Env) -> str:
+    return _ip(
+        env,
+        "route",
+        "get",
+        address,
+        absent=(
+            b"network is unreachable",
+            b"network unreachable",
+            b"host is unreachable",
+            b"host unreachable",
+            b"no route to host",
         ),
-        None,
     )
 
 
-def _default_devices(env: Env) -> list[str]:
+def _route(address: str, env: Env) -> str | None:
+    return next(_devices(_route_details(address, env)), None)
+
+
+def _default_routes(env: Env) -> str:
     # BusyBox ignores "default" as a selector and lists every route.
-    return list(_devices(_ip(env, "-4", "route", "show", "0.0.0.0/0")))
+    return _ip(env, "-4", "route", "show", "0.0.0.0/0")
 
 
-def _link(device: str, env: Env) -> bool:
+def _default_devices(env: Env) -> list[str]:
+    return list(_devices(_default_routes(env)))
+
+
+def _link(device: str, env: Env, *, timeout: float = 10) -> bool:
     problems = names.interface_problems(device)
     if problems:
         raise _failure("interface-name", problems[0])
@@ -159,6 +170,7 @@ def _link(device: str, env: Env) -> bool:
                 b"no such device",
                 b"not found",
             ),
+            timeout=timeout,
         )
     )
 
@@ -195,6 +207,157 @@ def _protected(device: str | None, other_interfaces: set[str]) -> bool:
     )
 
 
+def _host_key(host: str) -> str:
+    return host.lower().removesuffix(".")
+
+
+def _dns_name(host: str) -> bool:
+    return bool(
+        len(_host_key(host)) <= 253
+        and re.fullmatch(vpn_hosts._NAME, host)
+        and not re.fullmatch(vpn_hosts._NUMERIC_NAME, host)
+    )
+
+
+def _mapping_owner(record: records.TunnelRecord) -> str:
+    return vpn_hosts.owner(
+        os.getuid(), record["interface"], record["pid"], record["pid_start"]
+    )
+
+
+def _hosts_read(read, env: Env, *args, follow: bool = False):
+    path = vpn_hook.hosts_path(env)
+    try:
+        # Only ordinary, unprivileged inspection may follow a system hosts link.
+        if follow and not paths.test_enabled(env):
+            path = Path(os.path.realpath(path, strict=True))
+        return read(path, *args)
+    except FileNotFoundError:
+        if paths.test_enabled(env):
+            return None
+        raise _failure("hosts-file", f"Cannot find the hosts file at {path}.") from None
+    except (OSError, ValueError, vpn_hosts._HostsError) as error:
+        raise _failure(
+            "hosts-file", f"Cannot read temporary entries in {path}."
+        ) from error
+
+
+def _managed_targets(
+    hosts: Sequence[str], owner: str | None, env: Env
+) -> dict[str, tuple[str, ...]]:
+    if not any(_dns_name(host) for host in hosts):
+        return _resolve_addresses(hosts, env)
+    managed, before = _hosts_read(vpn_hosts.snapshot, env, follow=True) or ({}, None)
+    unclaimed = (
+        host
+        for host in hosts
+        if not (claim := managed.get(_host_key(host)))
+        or host.lower() not in claim.spellings
+    )
+    resolved = _resolve_addresses(unclaimed, env)
+    current, after = _hosts_read(vpn_hosts.snapshot, env, follow=True) or ({}, None)
+    targets = {}
+    for host in hosts:
+        key = _host_key(host)
+        entry = current.get(key) or managed.get(key)
+        addresses = resolved.get(host, ())
+        if not entry or not entry.covers(host, addresses):
+            targets[host] = addresses
+            continue
+        if entry.identity[1] != owner:
+            raise ActionFailed(
+                Problem(
+                    "hosts-conflict",
+                    f"A temporary VPN hosts entry already claims {host!r}.",
+                    "Stop the tunnel that owns the entry on this holder.",
+                )
+            )
+        targets[host] = ()
+    # A temporary entry could have appeared and disappeared between the scans.
+    if before != after:
+        raise _failure("hosts-file", "The hosts file changed during name resolution.")
+    return targets
+
+
+def _tunnel_link(device: str, env: Env) -> bool:
+    # A tunnel with an arbitrary name may own a subnet, without an exact host route.
+    data = _ip(env, "-j", "-d", "link", "show", "dev", device)
+    try:
+        (link,) = json.loads(data)
+        if link["ifname"] != device:
+            raise ValueError
+        kind = link.get("linkinfo", {}).get("info_kind")
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise _failure("ip-failed", f"Cannot identify link {device!r}.") from error
+    return kind in ("tun", "wireguard")
+
+
+def _check_fallback_routes(
+    targets: dict[str, tuple[str, ...]],
+    interfaces: set[str],
+    env: Env,
+    *,
+    gateway: str | None = None,
+    old_device: str | None = None,
+    skip_via: str | None = None,
+) -> dict[str, str]:
+    unique = {}
+    for host, addresses in targets.items():
+        for address in addresses:
+            unique.setdefault(address, host)
+    needed = {}
+    for address, host in unique.items():
+        if address == gateway:
+            raise ActionFailed(
+                Problem(
+                    "route-loop",
+                    f"{host} ({address}) is the VPN gateway.",
+                    "Remove this address from the hosts routed through the VPN.",
+                )
+            )
+        ip = IPv4Address(address)
+        details = _route_details(address, env)
+        current = next(_devices(details), None)
+        if (
+            not vpn_dns._safe_address(ip)
+            or current == "lo"
+            or details.startswith(("local ", "broadcast "))
+        ):
+            raise _failure(
+                "route-conflict", f"{host} ({address}) is a local or unsafe address."
+            )
+        if skip_via is not None and current == skip_via:
+            continue
+        owns_route = (
+            old_device is not None
+            and current == old_device
+            and current not in interfaces
+        )
+        if _protected(current, interfaces) and not owns_route:
+            raise _failure(
+                "route-conflict",
+                f"{host} ({address}) already routes through {current!r}.",
+            )
+        exact = _ip(env, "-4", "route", "show", f"{address}/32")
+        if exact.strip() and not (owns_route and set(_devices(exact)) == {current}):
+            raise _failure(
+                "route-conflict", f"{host} ({address}) already has a host route."
+            )
+        if skip_via is not None and current and _tunnel_link(current, env):
+            raise _failure(
+                "route-conflict",
+                f"{host} ({address}) already routes through {current!r}.",
+            )
+        needed[address] = host
+    return needed
+
+
+def _unresolved(host: str) -> ActionFailed:
+    return _failure(
+        "host-unresolved", f"Cannot resolve {host!r} to IPv4 on the holder."
+    )
+
+
 def _check_start(
     body: dict, env: Env, *, preflight: bool = False
 ) -> tuple[records.TunnelRecord | None, dict[str, tuple[str, ...]]]:
@@ -213,6 +376,7 @@ def _check_start(
                     "with --on and this holder's name.",
                 )
             )
+        _check_stale_mappings(record, env)
         record = None
     if preflight:
         if namespace:
@@ -232,39 +396,53 @@ def _check_start(
             _programs(env)
     if not namespace:
         _require_visible_proc(env)
+    saved = record
     record = _live_record(record, env)
     if record and not body["replace"]:
         return record, {}
-    if not namespace:
-        interfaces = _other_interfaces(name, env)
-        owns_device = record is not None and record["interface"] == device
-        if device in interfaces or (not owns_device and _link(device, env)):
-            raise _failure(
-                "interface-in-use",
-                f"Interface {device!r} already exists without a matching "
-                f"record for {name!r}.",
-            )
-    targets = {}
-    for host in definition["hosts"]:
-        addresses = _addresses(host, env)
-        if not addresses:
-            raise _failure(
-                "host-unresolved", f"Cannot resolve {host!r} to IPv4 on the holder."
-            )
-        targets[host] = addresses
-        if namespace:
-            continue
-        for address in addresses:
-            current = _route(address, env)
-            if _protected(current, interfaces) and (
-                record is None
-                or current != record["interface"]
-                or current in interfaces
-            ):
-                raise _failure(
-                    "route-conflict",
-                    f"{host} ({address}) already routes through {current!r}.",
-                )
+    if namespace:
+        targets = {}
+        for host in definition["hosts"]:
+            addresses = _addresses(host, env)
+            if not addresses:
+                raise _unresolved(host)
+            targets[host] = addresses
+        return record, targets
+    interfaces = _other_interfaces(name, env)
+    old_device = record["interface"] if record else None
+    if device in interfaces or (device != old_device and _link(device, env)):
+        raise _failure(
+            "interface-in-use",
+            f"Interface {device!r} already exists without a matching "
+            f"record for {name!r}.",
+        )
+    allow_dns = definition["kind"] in OPENCONNECT_KINDS
+    if allow_dns:
+        owner = (
+            _mapping_owner(saved)
+            if saved is not None and saved["record"] == 3
+            else None
+        )
+        targets = _managed_targets(definition["hosts"], owner, env)
+    else:
+        targets = {host: _addresses(host, env) for host in definition["hosts"]}
+    for host, addresses in targets.items():
+        if not addresses and not (allow_dns and _dns_name(host)):
+            raise _unresolved(host)
+    if allow_dns and not all(targets.values()):
+        vpn_hook._check_hosts_format(vpn_hook.hosts_path(env))
+        _check_fallback_routes(targets, interfaces, env, old_device=old_device)
+    else:
+        for host, addresses in targets.items():
+            for address in addresses:
+                current = _route(address, env)
+                if _protected(current, interfaces) and (
+                    current != old_device or current in interfaces
+                ):
+                    raise _failure(
+                        "route-conflict",
+                        f"{host} ({address}) already routes through {current!r}.",
+                    )
     return record, targets
 
 
@@ -309,17 +487,28 @@ def _change(env: Env) -> Iterator[Path]:
         try:
             if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
                 raise _failure("tunnel-lock", f"Invalid tunnel lock in {directory}.")
-            flock(lock, LOCK_EX)
+            interval = paths.lock_interval(_POLL, env)
+            while True:
+                try:
+                    flock(lock, LOCK_EX | LOCK_NB)
+                    break
+                except BlockingIOError:
+                    pass
+                if run.output_hung_up():
+                    raise _failure("interrupted", "Tunnel change interrupted.")
+                time.sleep(interval)
         except OSError as error:
             raise _failure("tunnel-lock", f"Cannot lock {directory}.") from error
+        if run.output_hung_up():
+            raise _failure("interrupted", "Tunnel change interrupted.")
         yield directory
 
 
-def _sudo(env: Env, *args: str) -> None:
+def _sudo(env: Env, *args: str, timeout: float = 120) -> None:
     try:
         run.run(
             ["sudo", *args],
-            timeout=120,
+            timeout=timeout,
             env=env,
             capture=args != ("-v",),
             text=False,
@@ -368,20 +557,87 @@ def _require_no_link(device: str, env: Env) -> None:
 def stop(name: str, env: Env) -> None:
     """Stop a recorded tunnel after rechecking the owner of its PID."""
     with _change(env):
-        record = records.read(name, env)
-        running = _live_record(record, env)
-        if record and record["mode"] == "namespace":
-            _signal_stop(record, env)
-            netns.ready_path(name, env).unlink(missing_ok=True)
-        elif record or run.find_program("ip", env=env):
-            if running:
-                _sudo(env, "-v")
-                _signal_stop(running, env)
-            device = record["interface"] if record else names.interface_name(name)
-            _require_no_link(device, env)
+        _stop_locked(name, records.read(name, env), env)
+
+
+def _stop_locked(name: str, record: records.TunnelRecord | None, env: Env) -> None:
+    running = _live_record(record, env)
+    if record and record["mode"] == "namespace":
+        _signal_stop(record, env)
+        netns.ready_path(name, env).unlink(missing_ok=True)
+    elif record or run.find_program("ip", env=env):
+        if running:
+            _sudo(env, "-v")
+            _signal_stop(running, env)
         if record:
-            records.remove(name, env)
+            _remove_mappings(record, env, validate_sudo=running is None)
+        device = record["interface"] if record else names.interface_name(name)
+        _require_no_link(device, env)
+    if record:
+        records.remove(name, env)
     output.note(f"Stopped {name!r}." if running else f"Tunnel {name!r} is not running.")
+
+
+def _hosts_change(
+    env: Env, action: str, *identities: str, mappings: dict | None = None
+) -> None:
+    verb = "publish" if action == "publish" else "remove"
+    try:
+        run.run(
+            ["sudo", "-n", *vpn_hook.hosts_command(env, action, *identities)],
+            timeout=10,
+            env=env,
+            input=json.dumps(mappings) if mappings is not None else None,
+            stdin=subprocess.DEVNULL if mappings is None else None,
+        )
+    except (ActionFailed, OSError) as error:
+        detail = f" {_said(error)}" if isinstance(error, ActionFailed) else ""
+        raise _failure(
+            "hosts-file", f"Cannot {verb} temporary VPN hosts entries.{detail}"
+        ) from error
+
+
+def _owned_mappings(record: records.TunnelRecord, env: Env) -> str | None:
+    definition = record["definition"]
+    if (
+        record["record"] < 3
+        or record["mode"] != "system"
+        or definition.get("kind") not in OPENCONNECT_KINDS
+        or not any(_dns_name(host) for host in definition.get("hosts", ()))
+    ):
+        return None
+    owner = _mapping_owner(record)
+    return owner if _hosts_read(vpn_hosts.present, env, owner, follow=True) else None
+
+
+def _check_stale_mappings(record: records.TunnelRecord, env: Env) -> None:
+    if _owned_mappings(record, env):
+        name = record["name"]
+        raise ActionFailed(
+            Problem(
+                "hosts-conflict",
+                f"Tunnel {name!r} still owns temporary VPN hosts entries.",
+                f"Run th tunnel down {name} first, with --on and this holder's name.",
+            )
+        )
+
+
+def _remove_mappings(
+    record: records.TunnelRecord, env: Env, *, validate_sudo: bool = False
+) -> bool:
+    owner = _owned_mappings(record, env)
+    if not owner:
+        return False
+    if validate_sudo:
+        _sudo(env, "-v")
+    try:
+        _hosts_change(env, "remove", owner)
+    except ActionFailed:
+        if _hosts_read(vpn_hosts.present, env, owner):
+            raise
+    if _hosts_read(vpn_hosts.present, env, owner):
+        raise _failure("hosts-file", "Temporary VPN hosts entries remain.")
+    return True
 
 
 def _prepare_log(log: Path, resources: ExitStack) -> BinaryIO:
@@ -467,7 +723,8 @@ def _verify(definition: dict, targets: dict[str, tuple[str, ...]], env: Env) -> 
                 "route-conflict", f"{cannot} It already routes through {current!r}."
             )
         try:
-            _sudo(env, "-n", "ip", "route", "replace", f"{address}/32", "dev", device)
+            action = "add" if definition.get("kind") == "openvpn" else "replace"
+            _sudo(env, "-n", "ip", "route", action, f"{address}/32", "dev", device)
         except ActionFailed as error:
             raise _failure("route-failed", f"{cannot} {_said(error)}") from error
         if (current := _route(address, env)) != device:
@@ -479,9 +736,21 @@ def _verify(definition: dict, targets: dict[str, tuple[str, ...]], env: Env) -> 
         )
 
 
-def _probe(host: str, port: int, env: Env) -> bool:
-    addresses = _addresses(host, env)
-    if not addresses:
+def _probe(
+    host: str,
+    port: int,
+    env: Env,
+    verified: dict[str, tuple[str, ...]] | None = None,
+    resolved: dict[str, tuple[str, ...]] | None = None,
+) -> bool:
+    addresses = (
+        resolved[host]
+        if resolved is not None and host in resolved
+        else _addresses(host, env)
+    )
+    if not addresses or (
+        verified is not None and set(addresses) != set(verified.get(host, ()))
+    ):
         return False
     deadline = time.monotonic() + 10
     for address in addresses:
@@ -497,12 +766,20 @@ def _probe(host: str, port: int, env: Env) -> bool:
     return True
 
 
-def _probes(probes: Sequence[Sequence], env: Env) -> list[bool]:
+def _probes(
+    probes: Sequence[Sequence],
+    env: Env,
+    *,
+    verified: dict[str, tuple[str, ...]] | None = None,
+    resolved: dict[str, tuple[str, ...]] | None = None,
+) -> list[bool]:
     """Probe concurrently, so that the slowest probe bounds the total."""
     if not probes:
         return []
     with ThreadPoolExecutor(max_workers=min(len(probes), 32)) as pool:
-        return list(pool.map(lambda probe: _probe(*probe, env), probes))
+        return list(
+            pool.map(lambda probe: _probe(*probe, env, verified, resolved), probes)
+        )
 
 
 def _legacy_prefix(
@@ -516,6 +793,257 @@ def _legacy_prefix(
     )
 
 
+def _ignore_term(*_):
+    pass
+
+
+def _run_openconnect(argv, **options):
+    # Exec resets this handler so SIGTERM can still stop the isolated daemon.
+    with _signals(_ignore_term, _TERM):
+        return subprocess.run(argv, **options)
+
+
+def _dns_metadata(hook: vpn_hook._Hook) -> tuple[str, tuple[str, ...]] | None:
+    try:
+        return hook.read()
+    except ActionFailed as error:
+        problem = error.problems[0]
+        if problem.code != "host-unresolved":
+            raise
+        raise ActionFailed(
+            Problem(
+                problem.code,
+                problem.message,
+                "Check the IPv4 DNS servers advertised by this VPN.",
+            )
+        ) from error
+
+
+def _wait_for_dns(
+    hook: vpn_hook._Hook, record: records.TunnelRecord, env: Env
+) -> tuple[str, tuple[str, ...]]:
+    name, device, log = record["name"], record["interface"], record["log"]
+    deadline = time.monotonic() + paths.wait_limit(10, env)
+    while (remaining := deadline - time.monotonic()) > 0:
+        metadata = _dns_metadata(hook)
+        try:
+            present = _link(device, env, timeout=remaining)
+        except ActionFailed as error:
+            _dns_metadata(hook)
+            if error.problems[0].code == "timeout":
+                break
+            raise
+        if metadata is None:
+            metadata = _dns_metadata(hook)
+        if _live_record(record, env) is None:
+            raise _failure(
+                "start-failed", f"OpenConnect for {name!r} exited. See {log}."
+            )
+        if metadata is not None and present:
+            return metadata
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    _dns_metadata(hook)
+    raise _failure(
+        "start-failed",
+        f"The VPN interface and DNS setup did not become ready. See {log}.",
+    )
+
+
+def _strict_rp_filter(device: str, env: Env) -> bool:
+    # Linux uses the larger of the global and incoming interface settings.
+    conf = paths.proc_root(env) / "sys/net/ipv4/conf"
+    try:
+        values = [
+            (conf / name / "rp_filter").read_bytes().strip() for name in ("all", device)
+        ]
+    except OSError:
+        return False
+    return set(values) <= {b"0", b"1"} and b"1" in values
+
+
+@contextmanager
+def _dns_route(
+    device: str, gateway: str, token: str, interfaces: set[str], env: Env, server: str
+) -> Iterator[None]:
+    def require_owner():
+        # A later launch may have reused the device name and server address.
+        marker = f"alias tunnelholder-{token}:{gateway}"
+        link = _ip(env, "link", "show", "dev", device)
+        if not any(line.strip() == marker for line in link.splitlines()):
+            raise _failure(
+                "route-failed", f"Cannot verify VPN interface ownership for {device!r}."
+            )
+
+    # Binding controls egress, but strict reverse-path filtering also checks the reply.
+    try:
+        needed = _check_fallback_routes(
+            {"VPN DNS server": (server,)},
+            interfaces,
+            env,
+            gateway=gateway,
+            skip_via=device,
+        )
+    except ActionFailed as error:
+        if error.problems[0].code in ("route-conflict", "route-loop"):
+            require_owner()
+            raise vpn_dns.RouteConflict(error.problems) from error
+        raise
+    require_owner()
+    if not needed:
+        try:
+            yield
+        finally:
+            require_owner()
+        return
+    route = (f"{server}/32", "dev", device)
+    try:
+        _sudo(env, "-n", "ip", "route", "add", *route, timeout=10)
+    except ActionFailed as error:
+        raise _failure(
+            "route-failed",
+            f"Cannot install temporary VPN DNS route via {device!r}. {_said(error)}",
+        ) from error
+    try:
+        if _route(server, env) != device:
+            raise _failure("route-failed", f"VPN DNS route does not use {device!r}.")
+        require_owner()
+        yield
+    finally:
+        try:
+            require_owner()
+            _sudo(env, "-n", "ip", "route", "del", *route, timeout=10)
+            if device in _devices(_ip(env, "-4", "route", "show", route[0])):
+                raise _failure("route-failed", "The temporary route is still present.")
+        except ActionFailed as error:
+            raise _failure(
+                "route-failed",
+                f"Cannot remove temporary VPN DNS route via {device!r}. {_said(error)}",
+            ) from error
+
+
+def _vpn_answers(
+    hosts: Sequence[str],
+    servers: Sequence[str],
+    device: str,
+    env: Env,
+    route: vpn_dns.ServerRoute,
+) -> dict[str, tuple[str, ...]]:
+    if paths.test_enabled(env):
+        raise _failure("host-unresolved", "VPN DNS is unavailable in test mode.")
+    return vpn_dns.resolve(hosts, servers, device, route=route)
+
+
+def _verify_fallback(
+    record: records.TunnelRecord, targets: dict[str, str], default: str, env: Env
+) -> None:
+    name, device, log = record["name"], record["interface"], record["log"]
+    for address, host in targets.items():
+        exact = _ip(env, "-4", "route", "show", f"{address}/32")
+        if set(_devices(exact)) != {device} or _route(address, env) != device:
+            raise _failure(
+                "route-failed",
+                f"{host} ({address}) lacks a verified host route through {device!r}.",
+            )
+    current = _default_routes(env)
+    if current != default or device in _devices(current):
+        raise _failure(
+            "default-route", f"The default route changed while starting {name!r}."
+        )
+    if not _link(device, env) or _live_record(record, env) is None:
+        raise _failure(
+            "start-failed",
+            f"The OpenConnect process or interface for {name!r} is unavailable. "
+            f"See {log}.",
+        )
+
+
+def _finish_dns_start(
+    hook: vpn_hook._Hook,
+    record: records.TunnelRecord,
+    targets: dict[str, tuple[str, ...]],
+    default: str,
+    env: Env,
+) -> dict[str, tuple[str, ...]]:
+    device = record["interface"]
+    gateway, servers = _wait_for_dns(hook, record, env)
+    deferred = {}
+    spellings = {}
+    for host, addresses in targets.items():
+        if not addresses:
+            # DNS ignores a final dot, but Linux hosts lookups distinguish it.
+            deferred.setdefault(_host_key(host), host)
+            spellings.setdefault(host.lower(), host)
+    route: vpn_dns.ServerRoute = nullcontext
+    if _strict_rp_filter(device, env):
+        route = partial(
+            _dns_route,
+            device,
+            gateway,
+            hook.token,
+            _other_interfaces(record["name"], env),
+            env,
+        )
+    answers = _vpn_answers(tuple(deferred.values()), servers, device, env, route)
+    verified = {
+        host: addresses or answers[deferred[_host_key(host)]]
+        for host, addresses in targets.items()
+    }
+    interfaces = _other_interfaces(record["name"], env)
+    unique = _check_fallback_routes(verified, interfaces, env, gateway=gateway)
+    for address, host in unique.items():
+        try:
+            _sudo(
+                env,
+                "-n",
+                "ip",
+                "route",
+                "add",
+                f"{address}/32",
+                "dev",
+                device,
+                timeout=10,
+            )
+        except ActionFailed as error:
+            raise _failure(
+                "route-failed",
+                f"Cannot install route for {host} ({address}) via {device!r}. "
+                f"{_said(error)}",
+            ) from error
+    _verify_fallback(record, unique, default, env)
+    owner = _mapping_owner(record)
+    mappings = {host: verified[host] for host in spellings.values()}
+    _hosts_change(env, "publish", hook.token, owner, mappings=mappings)
+    observed = _resolve_addresses(verified, env)
+    managed, _ = _hosts_read(vpn_hosts.snapshot, env) or ({}, None)
+    for host, addresses in verified.items():
+        key = _host_key(host)
+        claim = managed.get(key)
+        if key in deferred:
+            valid = claim and claim.identity == (hook.token, owner)
+        else:
+            valid = not claim or not claim.covers(host, addresses)
+        if not valid or set(observed[host]) != set(addresses):
+            raise ActionFailed(
+                Problem(
+                    "host-unresolved",
+                    f"The system resolver does not see the verified IPv4 "
+                    f"addresses for {host!r}.",
+                    "Check the hosts file and the holder's system resolver settings.",
+                )
+            )
+    _verify_fallback(record, unique, default, env)
+    return verified
+
+
+def _rollback_system(record: records.TunnelRecord, env: Env) -> None:
+    try:
+        _signal_stop(record, env)
+    finally:
+        _remove_mappings(record, env)
+    _require_no_link(record["interface"], env)
+    records.remove(record["name"], env)
+
+
 def _launch(
     body: dict,
     result: login.LoginResult,
@@ -523,7 +1051,7 @@ def _launch(
     old: records.TunnelRecord | None,
     targets: dict[str, tuple[str, ...]],
     env: Env,
-) -> None:
+) -> dict[str, tuple[str, ...]] | None:
     definition = body["tunnel"]
     name, device = definition["name"], definition["interface"]
     executable, slicer = _programs(env)
@@ -531,28 +1059,49 @@ def _launch(
     log = directory / f"{name}.log"
     args, host, cookie = login.openconnect_args(result, definition)
     stopped = False
+    record = None
+    protection = ExitStack()
     try:
         with ExitStack() as resources:
             stream = _prepare_log(log, resources)
             _check_pid_file(pid_file)
             prefix = _legacy_prefix(definition, executable, env, resources)
+            protection.enter_context(_signals(signal.SIG_IGN, _TERM))
             if old:
                 _signal_stop(old, env)
                 stopped = True
+                _remove_mappings(old, env)
                 _require_no_link(old["interface"], env)
                 records.remove(name, env)
-                # Routes through the old interface can have masked conflicts.
+                # The old tunnel's routes and entries can mask conflicts.
                 _, targets = _check_start(body, env)
-            # vpn-slice gets the addresses _verify checks: it routes addresses
-            # before it returns, but looks names up over the VPN in a child
-            # that routes them later, if the VPN's DNS knows them.
-            routed = dict.fromkeys(a for found in targets.values() for a in found)
-            command = shlex.join([str(slicer), "-v", *routed])
-            script = f"{command} >>{shlex.quote(str(log))} 2>&1"
+            else:
+                saved = records.read(name, env)
+                if saved and saved["mode"] == "system" and _remove_mappings(saved, env):
+                    _require_no_link(saved["interface"], env)
+                    _, targets = _check_start(body, env)
+            hook = None
+            if not all(targets.values()):
+                default = _default_routes(env)
+                hook = resources.enter_context(
+                    vpn_hook.setup(
+                        device,
+                        slicer,
+                        log,
+                        directory,
+                        env,
+                        other_interfaces=_other_interfaces(name, env),
+                    )
+                )
+                script = hook.script
+            else:
+                routed = dict.fromkeys(a for found in targets.values() for a in found)
+                command = shlex.join([str(slicer), "-v", *routed])
+                script = f"{command} >>{shlex.quote(str(log))} 2>&1"
             _create_pid_file(pid_file)
             launch_error = None
             try:
-                subprocess.run(
+                _run_openconnect(
                     [
                         _program("sudo", env),
                         "-n",
@@ -585,46 +1134,68 @@ def _launch(
                     "start-failed", f"OpenConnect failed to start {name!r}. See {log}."
                 )
                 if not pid_file.exists() or not pid_file.stat().st_size:
+                    if hook is not None:
+                        _dns_metadata(hook)
                     raise launch_error from error
             _check_pid_file(pid_file)
-            record = records.make_record(
-                definition,
-                pid=records.pid_from_file(pid_file),
-                executable=executable,
-                interface=device,
-                pid_file=pid_file,
-                log=log,
-                user=pwd.getpwuid(os.getuid()).pw_name,
-                client=body["client"],
-                env=env,
-            )
-            if _live_record(record, env) is None:
+            try:
+                verified_record = records.make_record(
+                    definition,
+                    pid=records.pid_from_file(pid_file),
+                    executable=executable,
+                    interface=device,
+                    pid_file=pid_file,
+                    log=log,
+                    user=pwd.getpwuid(os.getuid()).pw_name,
+                    client=body["client"],
+                    env=env,
+                )
+            except ActionFailed:
+                if hook is not None:
+                    _dns_metadata(hook)
+                raise
+            if _live_record(verified_record, env) is None:
+                if hook is not None:
+                    _dns_metadata(hook)
                 raise _failure(
                     "start-failed", f"OpenConnect for {name!r} exited. See {log}."
                 )
-            try:
-                records.write(record, env)
-                if launch_error:
-                    raise launch_error
-                _verify(definition, targets, env)
-            except ActionFailed as error:
-                try:
-                    _signal_stop(record, env)
-                    _require_no_link(device, env)
-                    records.remove(name, env)
-                except ActionFailed as cleanup:
-                    raise ActionFailed(
-                        (*error.problems, *cleanup.problems)
-                    ) from cleanup
-                raise
-    except (ActionFailed, OSError) as error:
-        if stopped:
-            output.note(f"The previous tunnel {name!r} was already stopped.")
-        if isinstance(error, OSError):
-            raise _failure(
-                "start-failed", f"Cannot start {name!r}. See {log}."
-            ) from error
-        raise
+            record = verified_record
+            records.write(record, env)
+            if launch_error:
+                if hook is not None:
+                    _dns_metadata(hook)
+                raise launch_error
+            if hook is not None:
+                return _finish_dns_start(hook, record, targets, default, env)
+            _verify(definition, targets, env)
+    except BaseException as error:
+        failure = (
+            _failure("start-failed", f"Cannot start {name!r}. See {log}.")
+            if isinstance(error, OSError)
+            else error
+        )
+        try:
+            if record is not None:
+                _rollback_system(record, env)
+        except (ActionFailed, OSError) as cleanup:
+            if not isinstance(failure, ActionFailed):
+                raise failure from cleanup
+            problems = (
+                cleanup.problems
+                if isinstance(cleanup, ActionFailed)
+                else [Problem("stop-failed", f"Cannot clean up {name!r}. See {log}.")]
+            )
+            raise ActionFailed((*failure.problems, *problems)) from cleanup
+        finally:
+            if stopped:
+                output.note(f"The previous tunnel {name!r} was already stopped.")
+        if failure is error:
+            raise
+        raise failure from error
+    finally:
+        protection.close()
+    return None
 
 
 def _inspect_namespace(
@@ -739,11 +1310,13 @@ def _launch_namespace(
     args, host, cookie = login.openconnect_args(result, definition)
     stopped = launched = False
     record = None
+    protection = ExitStack()
     try:
         with ExitStack() as resources:
             stream = _prepare_log(log, resources)
             _check_pid_file(pid_file)
             prefix = _legacy_prefix(definition, executable, env, resources)
+            protection.enter_context(_signals(signal.SIG_IGN, _TERM))
             if old:
                 _signal_stop(old, env)
                 stopped = True
@@ -787,7 +1360,7 @@ def _launch_namespace(
             launched = True
             launch_error = None
             try:
-                subprocess.run(
+                _run_openconnect(
                     argv,
                     input=f"{cookie}\n".encode(),
                     stdout=stream,
@@ -858,6 +1431,8 @@ def _launch_namespace(
         if failure is error:
             raise
         raise failure from error
+    finally:
+        protection.close()
 
 
 def start(body: dict, result: login.LoginResult, env: Env) -> None:
@@ -870,9 +1445,18 @@ def start(body: dict, result: login.LoginResult, env: Env) -> None:
         if body["mode"] == "namespace":
             results = _launch_namespace(body, result, directory, old, targets, env)
         else:
-            _launch(body, result, directory, old, targets, env)
+            verified = _launch(body, result, directory, old, targets, env)
     if body["mode"] == "system":
-        results = _probes(probes, env)
+        resolved = None
+        if verified is not None:
+            folded = {
+                _host_key(host): addresses for host, addresses in verified.items()
+            }
+            resolved = {
+                host: verified.get(host, folded.get(_host_key(host), ()))
+                for host, _ in probes
+            }
+        results = _probes(probes, env, resolved=resolved)
     name = body["tunnel"]["name"]
     failed = [
         f"{host}:{port}"
@@ -927,8 +1511,13 @@ def report_namespace(env: Env) -> dict:
 
     capability = netns.capability(env)
     programs = []
-    for name, directories in (("openconnect", _namespace_dirs(env)), ("tailscale", ())):
-        path = run.find_program(name, before_path=directories, env=env)
+    directories = _namespace_dirs(env)
+    for name, before_path in (
+        ("openconnect", directories),
+        ("openvpn", directories),
+        ("tailscale", ()),
+    ):
+        path = run.find_program(name, before_path=before_path, env=env)
         programs.append(
             {
                 "name": name,
@@ -990,20 +1579,41 @@ def report_context(
 
 def report_routes(hosts: list[str], env: Env) -> dict:
     """Read each host's route, common to all its addresses, and the default routes."""
+    return report_network(hosts, None, env)["routes"]
+
+
+def _resolve_addresses(hosts: Iterable[str], env: Env) -> dict[str, tuple[str, ...]]:
+    unique = dict.fromkeys(hosts)
+    if len(unique) < 2:
+        return {host: _addresses(host, env) for host in unique}
+    with ThreadPoolExecutor(max_workers=min(len(unique), 8)) as pool:
+        answers = pool.map(lambda host: _addresses(host, env), unique)
+        return dict(zip(unique, answers, strict=True))
+
+
+def report_network(hosts: list[str], probes: list[list] | None, env: Env) -> dict:
+    """Check routes and probe the same IPv4 addresses, including empty answers."""
+    resolved = _resolve_addresses(hosts, env)
     routes = {}
-    for host in dict.fromkeys(hosts):
-        addresses = _addresses(host, env)
+    for host, addresses in resolved.items():
         devices = {_route(address, env) for address in addresses}
         routes[host] = {
             "address": addresses[0] if addresses else None,
             "dev": devices.pop() if len(devices) == 1 else None,
         }
-    return {"hosts": routes, "default": _default_devices(env)}
+    report = {"routes": {"hosts": routes, "default": _default_devices(env)}}
+    if probes is not None:
+        report["probes"] = report_probes(probes, env, resolved=resolved)
+    return report
 
 
-def report_probes(probes: list[list], env: Env) -> list[dict]:
+def report_probes(
+    probes: list[list], env: Env, *, resolved: dict[str, tuple[str, ...]] | None = None
+) -> list[dict]:
     """Observe TCP connectivity to the requested destinations."""
     return [
         {"host": host, "port": port, "ok": ok}
-        for (host, port), ok in zip(probes, _probes(probes, env), strict=True)
+        for (host, port), ok in zip(
+            probes, _probes(probes, env, resolved=resolved), strict=True
+        )
     ]

@@ -7,7 +7,7 @@ from importlib import metadata
 
 from .. import output, paths, run
 from ..config import Config
-from ..config.schema import VPN_KINDS
+from ..config.schema import OPENCONNECT_KINDS, VPN_KINDS
 from ..errors import ActionFailed, Problem
 from ..holder import interface, lima
 from ..tunnel.openconnect import _NAMESPACE_FIXES
@@ -17,9 +17,11 @@ _MINIMUM = {
     "ssh": "8.4",
     "limactl": ".".join(map(str, lima._MINIMUM_LIMA)),
     "python3": "3.11",
+    "openvpn": "2.6",
 }
 _KNOWN_GOOD = {
     "openconnect": "9.12",
+    "openvpn": "2.6.14",
     "vpn-slice": "0.16.1",
     "openconnect-sso": "0.8.1 with Python 3.11",
     "nft": "Alpine 3.23 template",
@@ -28,12 +30,14 @@ _PACKAGES = {
     "alpine": {
         "python3": "apk add python3",
         "openconnect": "apk add openconnect",
+        "openvpn": "sudo apk add openvpn",
         "vpn-slice": "apk add vpn-slice",
         "dig": "apk add bind-tools",
         "nft": "apk add nftables",
     },
     "debian": {
         "openconnect": "sudo apt install openconnect",
+        "openvpn": "sudo apt install openvpn",
         "vpn-slice": "uv tool install vpn-slice",
         "dig": "sudo apt install bind9-dnsutils",
         "gp-saml-gui": "sudo apt install gp-saml-gui",
@@ -46,8 +50,6 @@ _PACKAGES = {
 _SSO_INSTALL = (
     "uv tool install --python 3.11 --with 'setuptools<81' openconnect-sso==0.8.1"
 )
-_VPN_PROGRAMS = ("python3", "openconnect", "vpn-slice", "dig", "ip", "sudo")
-_NAMESPACE_VPN_PROGRAMS = ("python3", "openconnect")
 
 
 def _system(
@@ -168,8 +170,18 @@ def _holder(
         raise ActionFailed(holder_unreachable(config, name), data=place) from error
     kinds = {config.tunnels[tunnel].kind for tunnel in config.tunnels_expected_on(name)}
     required = []
-    if kinds.intersection(VPN_KINDS):
-        required.extend(_NAMESPACE_VPN_PROGRAMS if namespace else _VPN_PROGRAMS)
+    uses_vpn = bool(kinds.intersection(VPN_KINDS))
+    uses_openconnect = bool(kinds.intersection(OPENCONNECT_KINDS))
+    if uses_vpn:
+        required.append("python3")
+    if uses_openconnect:
+        required.append("openconnect")
+    if "openvpn" in kinds:
+        required.append("openvpn")
+    if uses_openconnect and not namespace:
+        required.extend(("vpn-slice", "dig"))
+    if uses_vpn and not namespace:
+        required.extend(("ip", "sudo"))
     if holder.kind == "lima":
         required.append("nft")
     if "tailscale" in kinds:
@@ -180,7 +192,7 @@ def _holder(
         if program == "python3" and (namespace or holder.kind == "ssh"):
             found, version = True, state.python
         row = _program(program, found, version, family, holder.kind)
-        if namespace and program in _NAMESPACE_VPN_PROGRAMS:
+        if namespace and program in {"python3", "openconnect", "openvpn"}:
             row["install"] = None
         if namespace and program == "openconnect":
             row["minimum"] = "8.20"
@@ -203,6 +215,11 @@ def _program_problem(
         fix = "Install TunnelHolder with the macos extra."
     elif namespace and name == "openconnect":
         fix = "Install openconnect under the home directory; see the holders page."
+    elif namespace and name == "openvpn":
+        fix = (
+            f"Install OpenVPN {minimum} or newer under the home directory. "
+            "See the holders page."
+        )
     elif namespace and name == "python3":
         fix = (
             "Install Python 3.11 or newer under the home directory, for example with "
@@ -243,7 +260,10 @@ def inspect(config: Config, env: Mapping[str, str]) -> tuple[dict, list[Problem]
         if (
             capability is not None
             and not capability["available"]
-            and any(program["name"] == "openconnect" for program in place["programs"])
+            and any(
+                program["name"] in {"openconnect", "openvpn"}
+                for program in place["programs"]
+            )
         ):
             reason, detail = capability["reason"], capability["detail"]
             problems.append(

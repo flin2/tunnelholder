@@ -110,13 +110,11 @@ def render_lima(
         ),
     ]
     # Tailscale is installed by holder provision, so a tailnet added later reaches it.
-    script = _SYSTEM_PROVISION
+    script = dedent(_SYSTEM_PROVISION).lstrip("\n")
     if vz_nat:
-        script += _VZ_NAT_PROVISION
-    provision.append(
-        "  - mode: system\n    script: |\n"
-        + indent(dedent(script).lstrip("\n"), " " * 6)
-    )
+        script += dedent(_VZ_NAT_PROVISION)
+    script += "\n" + resources.joinpath("chrony.sh").read_text(encoding="utf-8")
+    provision.append("  - mode: system\n    script: |\n" + indent(script, " " * 6))
     return header + "".join(provision)
 
 

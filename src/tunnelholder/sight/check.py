@@ -203,6 +203,7 @@ def _report(
     tunnels: Iterable[str] = (),
     hosts: Iterable[str] = (),
     probes: Iterable[tuple[str, int]] = (),
+    timeout: int = _REPORT_TIMEOUT,
 ) -> dict | Problem:
     try:
         code, reply = interface.run_session(
@@ -219,7 +220,7 @@ def _report(
             },
             read_only=True,
             batch=True,
-            timeout=_REPORT_TIMEOUT,
+            timeout=timeout,
             env=env,
         )
     except (ActionFailed, OSError):
@@ -268,10 +269,18 @@ def _vpn_entry(report: dict, name: str) -> dict | None:
     return next((entry for entry in report["tunnels"] if entry["name"] == name), None)
 
 
-def _routing(route: _Route, record: dict, report: dict | Problem) -> str | Problem:
+def _restart_fix(name: str, holder: str, kind: str) -> str:
+    up = f"th tunnel up {name} --on {holder}"
+    if kind == "openvpn":
+        return f"Run th tunnel down {name} --on {holder}, then {up}."
+    return f"{up} --replace"
+
+
+def _routing(
+    route: _Route, record: dict, report: dict | Problem, *, kind: str
+) -> str | Problem:
     host = route.destination.host
-    tunnel = route.destination.tunnel
-    fix = f"th tunnel up {tunnel} --on {route.holder} --replace"
+    fix = _restart_fix(route.destination.tunnel, route.holder, kind)
     carried = record["definition"].get("hosts")
     if not isinstance(carried, list) or not any(
         isinstance(item, str) and item.casefold() == host.casefold() for item in carried
@@ -296,7 +305,7 @@ def _routing(route: _Route, record: dict, report: dict | Problem) -> str | Probl
 
 
 def _default_route(
-    name: str, holder: str, record: dict, report: dict | Problem
+    name: str, holder: str, record: dict, report: dict | Problem, *, kind: str
 ) -> str | Problem:
     if isinstance(report, Problem):
         return report
@@ -305,7 +314,7 @@ def _default_route(
         return Problem(
             "default-route-on-tunnel",
             f"The default route on {holder} uses {name}'s interface {device}.",
-            f"th tunnel up {name} --on {holder} --replace",
+            _restart_fix(name, holder, kind),
         )
     return f"The default route stays off {device}."
 
@@ -419,11 +428,13 @@ def inspect(
     modes = {
         holder: interface.holder_mode(config.holders[holder]) for holder in holders
     }
-    vpn_contexts = {
-        (route.holder, route.destination.tunnel)
-        for route in vpn_routes
-        if modes[route.holder] == "namespace"
-    }
+    vpn_contexts = set()
+    system_hosts = {}
+    for route in vpn_routes:
+        if modes[route.holder] == "namespace":
+            vpn_contexts.add((route.holder, route.destination.tunnel))
+        else:
+            system_hosts.setdefault(route.holder, []).append(route.destination.host)
 
     def context_for(route: _Route) -> str | None:
         tunnel = route.destination.tunnel
@@ -468,7 +479,7 @@ def inspect(
             env,
             holder,
             ["routes"],
-            hosts=(r.destination.host for r in vpn_routes if r.holder == holder),
+            hosts=system_hosts.get(holder, ()),
         )
 
     @cache
@@ -480,6 +491,18 @@ def inspect(
         )
         if holder is None:
             return {"probes": interface.report_probes(list(endpoints), env)}
+        # Only probe after the routing group passes. DNS may have changed by then.
+        hosts = system_hosts.get(holder, ())
+        if hosts:
+            return _report(
+                config,
+                env,
+                holder,
+                ["routes", "probes"],
+                hosts=hosts,
+                probes=endpoints,
+                timeout=40,
+            )
         return _report(config, env, holder, ["probes"], probes=endpoints)
 
     def check_tunnel(name: str, holder: str) -> str | Problem:
@@ -487,21 +510,39 @@ def inspect(
         return _tunnel(name, holder, tailnet, modes[holder], tunnel_report(holder))
 
     def check_route(route: _Route) -> str | Problem:
-        report = tunnel_report(route.holder)
-        entry = _vpn_entry(report, route.destination.tunnel)
+        name = route.destination.tunnel
+        entry = _vpn_entry(tunnel_report(route.holder), name)
         return _routing(
-            route, entry["record"], route_report(route.holder, context_for(route))
+            route,
+            entry["record"],
+            route_report(route.holder, context_for(route)),
+            kind=config.tunnels[name].kind,
         )
 
     def check_default(name: str, holder: str) -> str | Problem:
         entry = _vpn_entry(tunnel_report(holder), name)
         context = name if modes[holder] == "namespace" else None
         return _default_route(
-            name, holder, entry["record"], route_report(holder, context)
+            name,
+            holder,
+            entry["record"],
+            route_report(holder, context),
+            kind=config.tunnels[name].kind,
         )
 
     def check_probe(route: _Route) -> str | Problem:
-        return _probe(route, probe_report(route.holder, context_for(route)))
+        holder, name = route.holder, route.destination.tunnel
+        report = probe_report(holder, context_for(route))
+        if holder in system_hosts and name and config.tunnels[name].kind != "tailscale":
+            record = _vpn_entry(tunnel_report(holder), name)["record"]
+            kind = config.tunnels[name].kind
+            routing = _routing(route, record, report, kind=kind)
+            if isinstance(routing, Problem):
+                return routing
+            default = _default_route(name, holder, record, report, kind=kind)
+            if isinstance(default, Problem):
+                return default
+        return _probe(route, report)
 
     checks = _Checks()
     checks.group("aliases", ((a.name, partial(_alias, env, a)) for a in aliases))

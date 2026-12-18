@@ -3,12 +3,14 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 from standins.driver import install
 
 from tunnelholder import __version__
+from tunnelholder.tunnel import openvpn, ovpn_mgmt
 
 
 @pytest.fixture
@@ -102,7 +104,7 @@ def test_ssh_loopback(th_env, loopback_holder, calls, invoke):
     )
     result = invoke("ssh", "vm", 'exec "$HOME/.local/bin/tunnelholder" agent hello')
     assert result.returncode == 0
-    assert json.loads(result.stdout)["interface"] == 2
+    assert json.loads(result.stdout)["interface"] == 3
     result = invoke("ssh", "vm", "ip -4 route get 192.0.2.1")
     assert result.returncode == 2
     assert calls()[0] == {
@@ -277,6 +279,98 @@ def test_openconnect_failure(state, invoke):
     assert (result.returncode, result.stderr) == (1, "login failed\n")
     assert state.load()["processes"] == {}
     assert state.load()["interfaces"] == {}
+
+
+def test_openvpn_standin_management_and_hook(th_env, state, calls, invoke):
+    _, home = th_env
+    device, address = "th-standin", "192.0.2.94"
+    hook, log = home / "up", home / "log"
+    pid_file, path = home / "pid", home / "management"
+    hook.write_text(openvpn.hook_text(home / "bin/ip", device, [address]))
+    state.update(
+        lambda data: data["replies"].update(
+            {
+                "openvpn": {
+                    "password": ["fixture-one", "fixture-two", "fixture-three"],
+                    "management_lines": [">PASSWORD:Auth-Token:synthetic-fixture"],
+                }
+            }
+        )
+    )
+    version = invoke("openvpn", "--version")
+    assert version.returncode == 0
+    assert version.stdout.startswith("OpenVPN 2.6.14 ")
+    result = invoke(
+        "openvpn",
+        "--config",
+        "stdin",
+        "--dev",
+        device,
+        "--up",
+        f'/bin/sh "{hook}"',
+        "--writepid",
+        str(pid_file),
+        "--log-append",
+        str(log),
+        "--management",
+        str(path),
+        "unix",
+        "--management-query-passwords",
+        input="client\nremote 203.0.113.41 1194 udp\n",
+    )
+    assert result.returncode == 0, result.stderr
+    pid = pid_file.read_text().strip()
+
+    def connect():
+        return ovpn_mgmt.connect(path, time.monotonic() + 5, lambda: True)
+
+    def next_question(conn):
+        for line in ovpn_mgmt.lines(conn, deadline=time.monotonic() + 5):
+            if ovpn_mgmt.question(line):
+                return
+        pytest.fail("OpenVPN stand-in closed before a question.")
+
+    try:
+        with connect() as conn:
+            lines = ovpn_mgmt.lines(conn, deadline=time.monotonic() + 5)
+            assert next(lines).startswith(">INFO:")
+            assert ovpn_mgmt.token(next(lines))
+            assert ovpn_mgmt.question(next(lines))
+            assert not state.load()["interfaces"]
+        with connect() as conn:
+            next_question(conn)
+            ovpn_mgmt.answer(conn, "user", "fixture-one", time.monotonic() + 5)
+        assert state.load()["addresses"] == {device: "10.8.0.2/32"}
+        assert state.load()["interfaces"] == {device: "UP"}
+        assert state.load()["routes"] == {address: f"dev {device}"}
+        with connect() as conn:
+            (home / "ask-again").touch()
+            next_question(conn)
+            ovpn_mgmt.answer(conn, "user", "fixture-two", time.monotonic() + 5)
+        with connect() as conn:
+            (home / "reject-token").touch()
+            lines = ovpn_mgmt.lines(conn, deadline=time.monotonic() + 5)
+            assert any(ovpn_mgmt.refused(line) for line in lines)
+            next_question(conn)
+            ovpn_mgmt.answer(conn, "user", "fixture-three", time.monotonic() + 5)
+    finally:
+        assert invoke("kill", "-INT", pid).returncode == 0
+        state.finish_openvpn_workers()
+
+    assert not path.exists()
+    assert not pid_file.exists()
+    assert not state.load()["processes"]
+    assert not state.load()["addresses"]
+    assert not state.load()["routes"]
+    assert [
+        call["stdin"]
+        for call in calls()
+        if call["program"] == "openvpn-management" and call["args"][0] == "password"
+    ] == [
+        'password "Auth" "fixture-one"',
+        'password "Auth" "fixture-two"',
+        'password "Auth" "fixture-three"',
+    ]
 
 
 def test_routes(th_env, state, calls, invoke):
@@ -608,3 +702,85 @@ def test_curl_serves_only_test_fixtures(th_env, invoke):
     assert (
         invoke("curl", base + "../stable.json", "-o", str(destination)).returncode == 22
     )
+
+
+@pytest.fixture
+def askpass_recorder(th_env):
+    _, home = th_env
+    executable = home / "record-askpass"
+    marker = executable.with_suffix(".ran")
+    executable.write_text('#!/bin/sh\ntouch "$0.ran"\nexit 1\n', encoding="utf-8")
+    executable.chmod(0o700)
+    return str(executable), marker
+
+
+def test_sudo_password_required_askpass_and_noninteractive(
+    th_env, state, calls, askpass_recorder
+):
+    env, _ = th_env
+    executable, marker = askpass_recorder
+    env = {**env, "SUDO_ASKPASS": executable, "WAYLAND_SOCKET": "7"}
+    state.update(
+        lambda data: data["replies"].update({"sudo -v": {"password_required": True}})
+    )
+    for args in (["-n", "-v"], ["-v"]):
+        result = subprocess.run(
+            ["sudo", *args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            start_new_session=True,
+            timeout=8,
+        )
+        assert result.returncode == 1
+        if args[0] == "-n":
+            assert result.stderr == "sudo: a password is required\n"
+            assert not marker.exists()
+        else:
+            assert marker.exists()
+            assert result.stderr == ""
+    events = [call["event"] for call in calls() if "event" in call]
+    assert events == ["password-required", "password-required", "askpass"]
+
+
+def test_ssh_password_required_for_jump(th_env, state, calls, invoke, askpass_recorder):
+    _, home = th_env
+    executable, marker = askpass_recorder
+    config = home / "ssh-config"
+    config.write_text(
+        "Host vm\n    HostName target.example.org\n    ProxyJump goal\n",
+        encoding="utf-8",
+    )
+    state.update(
+        lambda data: data["replies"].update(
+            {"ssh password goal": {"password_required": True}}
+        )
+    )
+    options = ("-F", str(config), "-o", "BatchMode=yes")
+    password_env = {"SSH_ASKPASS": executable, "SSH_ASKPASS_REQUIRE": "force"}
+    assert invoke("ssh", *options, "goal", **password_env).returncode == 255
+    assert not marker.exists()
+    result = invoke("ssh", *options, "vm", "true", **password_env)
+    assert result.returncode == 255
+    assert "Permission denied (publickey,password)." in result.stderr
+    assert marker.exists()
+    [prompt] = [call for call in calls() if call.get("event") == "askpass"]
+    assert prompt["args"] == ["-F", str(config), "-W", "target.example.org:22", "goal"]
+
+
+def test_ssh_separate_session_relays_and_reaps(loopback_holder, state, calls, invoke):
+    loopback_holder("vm")
+    state.update(lambda data: data["replies"].update({"ssh separate-session vm": {}}))
+    command = 'read -r line; printf "%s\\n" "$line"; printf "%s\\n" "note" >&2; exit 7'
+    result = invoke("ssh", "-T", "vm", command, input="payload\n")
+    assert (result.returncode, result.stdout, result.stderr) == (
+        7,
+        "payload\n",
+        "note\n",
+    )
+    started, exited = calls()
+    assert started["agent_pid"] != started["ssh_pid"]
+    assert exited["agent_pid"] == started["agent_pid"]
+    assert (exited["event"], exited["status"]) == ("agent-exit", 7)

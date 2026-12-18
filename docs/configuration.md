@@ -8,7 +8,7 @@ On the client, create a commented example at the selected path if the file is ab
 th config init
 ```
 
-After editing, run `th config check` to find unknown fields, invalid values, broken references, alias collisions and route loops. Run `th config show` to print the effective configuration with defaults. See the [full example](../examples/config.toml), [SSH holder example](../examples/ssh-holder.toml), [Linux workstation example](../examples/local-holder.toml) or [namespace holder example](../examples/namespace-holder.toml).
+After editing, run `th config check` to find unknown fields, invalid values, broken references, alias collisions, route loops and OpenVPN profile errors. Run `th config show` to print the effective configuration with defaults. See the [full example](../examples/config.toml), [SSH holder example](../examples/ssh-holder.toml), [Linux workstation example](../examples/local-holder.toml), [namespace holder example](../examples/namespace-holder.toml) or [OpenVPN example](../examples/openvpn.toml).
 
 ## Fields and defaults
 
@@ -26,11 +26,14 @@ Replace `NAME` with a name that starts with a lower-case letter and uses lower-c
 | `[holder.NAME]` | `start_timeout` | `lima` | no | `"90s"` | Time budget for lifecycle operations and Tailscale readiness. |
 | `[holder.NAME]` | `ssh` | `ssh` | yes | Unset | SSH alias or `user@host`. For a custom port, set `Port` on an alias in your SSH config and use that alias here. |
 | `[holder.NAME]` | `vpn_mode` | `ssh`, `local` | no | `"system"` | `"system"` installs VPN host routes in the holder's routing table. `"namespace"` runs the VPN without root in a private network namespace on a Linux holder. |
-| `[tunnel.NAME]` | `kind` | All | yes | Unset | `"anyconnect"`, `"globalprotect"` or `"tailscale"`. |
+| `[tunnel.NAME]` | `kind` | All | yes | Unset | `"anyconnect"`, `"globalprotect"`, `"openvpn"` or `"tailscale"`. |
 | `[tunnel.NAME]` | `server` | `anyconnect`, `globalprotect` | yes | Unset | VPN host name. AnyConnect also accepts an HTTPS URL with a group path. |
-| `[tunnel.NAME]` | `user` | `globalprotect` | no | Unset | Expected account. A different login produces a warning. AnyConnect asks for the account in its window. |
-| `[tunnel.NAME]` | `interface` | `anyconnect`, `globalprotect` | no | `th-NAME` | Linux interface name of at most 15 characters. |
-| `[tunnel.NAME]` | `extra_hosts` | `anyconnect`, `globalprotect` | no | `[]` | Additional IPv4 addresses or host names to route through this VPN. |
+| `[tunnel.NAME]` | `user` | `globalprotect`, `openvpn` | no | Unset | For GlobalProtect, the expected account. A different login produces a warning. For OpenVPN, the username sent. If omitted, the client asks in the terminal. |
+| `[tunnel.NAME]` | `config` | `openvpn` | yes | Unset | Path to the client's `.ovpn` file. Use an absolute path or one starting with `~/`. |
+| `[tunnel.NAME]` | `password_command` | `openvpn` | no | Unset | An array of command arguments run on the client without a shell. The first line of output is the password. |
+| `[tunnel.NAME]` | `credentials` | `openvpn` | no | `"client"` | With `"client"`, the holder keeps no copy and a client helper answers password prompts. With `"holder"`, OpenVPN on the holder keeps the password in memory while the tunnel runs. |
+| `[tunnel.NAME]` | `interface` | `anyconnect`, `globalprotect`, `openvpn` | no | `th-NAME` | Linux interface name of at most 15 characters. |
+| `[tunnel.NAME]` | `extra_hosts` | `anyconnect`, `globalprotect`, `openvpn` | no | `[]` | Additional IPv4 addresses or host names to route through this VPN. |
 | `[tunnel.NAME]` | `client_version` | `anyconnect` | no | Unset | Version OpenConnect presents to a server that expects a recognized AnyConnect client. |
 | `[tunnel.NAME]` | `entry` | `globalprotect` | no | `"portal"` | Use `"gateway"` when the gateway requires its own login. |
 | `[tunnel.NAME]` | `client_os` | `globalprotect` | no | `"linux"` | Identity to present to the service. Choices are `"linux"`, `"windows"` and `"mac"`. |
@@ -56,15 +59,23 @@ Use ports from 1 to 65535 and durations of at most 2,147,483,647 seconds. Give `
 
 ## VPN mode
 
-Set `vpn_mode = "namespace"` in the holder's table to use the [Linux holder without root](holders.md#linux-holder-without-root) setup. The setting applies to AnyConnect and GlobalProtect on that holder. Tailscale uses the holder's own network. A Lima holder rejects the field with `field-for-kind`. On a client other than Linux, `th config check` rejects namespace mode on a `local` holder with `invalid-value` and the message `must be "system" on a client that is not Linux`.
+Set `vpn_mode = "namespace"` in the holder's table to use the [Linux holder without root](holders.md#linux-holder-without-root) setup. The setting applies to AnyConnect, GlobalProtect and OpenVPN on that holder. Tailscale uses the holder's own network. A Lima holder rejects the field with `field-for-kind`. On a client other than Linux, `th config check` rejects namespace mode on a `local` holder with `invalid-value` and the message `must be "system" on a client that is not Linux`.
+
+System mode adds host routes to the holder's routing table. Every account on the holder uses those routes while the tunnel is up. Configured AnyConnect and GlobalProtect hostnames that need the VPN's DNS also get [temporary entries in the holder's hosts file](tunnels.md#vpn-only-hostnames). Use namespace mode when other accounts should have separate routing.
 
 VPN destinations through a namespace-mode holder get generated aliases with a `ProxyCommand` that runs the SSH relay. Only SSH through those aliases uses the VPN. An ordinary shell or job on the holder uses the holder's network. The VPN routes to `extra_hosts` also live inside the namespace and are reachable only through the relay. To open SSH to one of them, configure it as a destination and install its alias.
+
+## OpenVPN file
+
+Set `kind = "openvpn"` and point `config` to a client profile, for example `config = "~/vpn/office.ovpn"`. Keep any referenced certificate and key files with it at the paths the profile names. TunnelHolder reads them relative to the profile's directory unless their paths are absolute, and sends the holder rewritten profile contents with those files embedded. The `config` path and `password_command` stay on the client.
+
+Run `th config check` on the client after changing a profile. It reads every OpenVPN profile and reports the file and line for a rejected option when available. A start reads the profile for that tunnel. Status and stop still work if the file is moved. For supported profiles and credential options, see [OpenVPN](tunnels.md#openvpn).
 
 ## Add a destination
 
 On the client, add a new `[destination.store]` with its SSH address and login details. To reach it through the existing campus VPN on `vm`, set `tunnel = "campus"` and `routes = ["vm"]`. This creates the alias `store-vm`. Check the edited file with `th config check`, then install the new alias with `th ssh install`.
 
-If you added a VPN destination, [renew the running VPN](tunnels.md#renew-a-vpn-or-restore-a-route) so it installs the route to the new host. For `campus` on `vm`, run the following on the client and complete the new sign-in. A new tailnet destination can proceed directly to the check after alias installation.
+If you added a VPN destination, [renew the running VPN](tunnels.md#renew-a-vpn-or-restore-a-route) so it installs the route to the new host. For an OpenVPN tunnel, use [down and up](tunnels.md#recover-or-restart-openvpn). For AnyConnect or GlobalProtect such as `campus` on `vm`, run the following on the client and complete the new sign-in. A new tailnet destination can proceed directly to the check after alias installation.
 
 ```sh
 th tunnel up campus --on vm --replace
@@ -74,4 +85,4 @@ Check the new route from the client. For a first interactive login, use `th chec
 
 ## Provider options
 
-See [AnyConnect](tunnels.md#cisco-anyconnect) or [GlobalProtect](tunnels.md#palo-alto-globalprotect) for when to use their provider options.
+See [AnyConnect](tunnels.md#cisco-anyconnect), [GlobalProtect](tunnels.md#palo-alto-globalprotect) or [OpenVPN](tunnels.md#openvpn) for provider options.

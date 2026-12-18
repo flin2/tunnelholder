@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+from functools import partial
 from importlib.resources import files
 from types import SimpleNamespace
 
@@ -279,6 +280,20 @@ def test_enrollment_time_limits(
     ]
 
 
+def test_hangup_during_status_cleanup(th_env, monkeypatch):
+    env, _ = th_env
+    release = subprocess.Popen.__del__
+
+    def disconnect(child):
+        release(child)
+        signal.raise_signal(signal.SIGHUP)
+
+    with pytest.raises(handoff._Cancelled), handoff._operation() as (cancel, _):
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess.Popen, "__del__", disconnect)
+            tailscale._status(env, runner=partial(tailscale._pending_command, cancel))
+
+
 def test_disconnected_start_removes_request(
     configure, th_env, loopback_holder, state, calls
 ):
@@ -397,6 +412,9 @@ def test_report_paths_and_probes(
     assert reply["probes"] == [
         {"host": host, "port": 2222, "ok": False} for host in hosts
     ]
+    state.update(
+        lambda data: data["instances"].update({"th-vm": {"status": "Running"}})
+    )
     result = run_th("tunnel", "status", "tailnet")
     assert result.returncode == 0, result.stderr
     assert "Running, alice-vm, degraded" in result.stdout
@@ -473,6 +491,9 @@ def test_report_machine_names(configure, th_env, loopback_holder, state):
 def test_status_needs_login(configure, loopback_holder, state, run_th, calls):
     configure()
     loopback_holder("vm")
+    state.update(
+        lambda data: data["instances"].update({"th-vm": {"status": "Running"}})
+    )
     state.update(lambda data: data.update(backend_state="NeedsLogin"))
     result = run_th("tunnel", "status", "tailnet")
     assert result.returncode == 0, result.stderr
@@ -484,6 +505,9 @@ def test_status_needs_login(configure, loopback_holder, state, run_th, calls):
 def test_status_unavailable(configure, loopback_holder, state, run_th):
     configure()
     loopback_holder("vm")
+    state.update(
+        lambda data: data["instances"].update({"th-vm": {"status": "Running"}})
+    )
     state.update(
         lambda data: data["replies"].update({"tailscale status --json": {"code": 1}})
     )

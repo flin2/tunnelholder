@@ -165,11 +165,16 @@ def proc_root(env: Mapping[str, str] = os.environ) -> Path:
     return Path("/proc")
 
 
-def wait_limit(seconds: float, env: Mapping[str, str] = os.environ) -> float:
+def wait_limit(
+    seconds: float,
+    env: Mapping[str, str] = os.environ,
+    *,
+    variable: str = "TUNNELHOLDER_TEST_WAIT",
+) -> float:
     """Use the optional test wait limit in seconds."""
     if not test_enabled(env):
         return seconds
-    override = env.get("TUNNELHOLDER_TEST_WAIT")
+    override = env.get(variable)
     if override is None:
         return seconds
     try:
@@ -181,9 +186,14 @@ def wait_limit(seconds: float, env: Mapping[str, str] = os.environ) -> float:
     raise ConfigError(
         Problem(
             "test-wait",
-            "TUNNELHOLDER_TEST_WAIT must be a finite, nonnegative number of seconds.",
+            f"{variable} must be a finite, nonnegative number of seconds.",
         )
     )
+
+
+def lock_interval(seconds: float, env: Mapping[str, str] = os.environ) -> float:
+    """Use the optional test interval between attempts to acquire the tunnel lock."""
+    return wait_limit(seconds, env, variable="TUNNELHOLDER_TEST_LOCK_INTERVAL")
 
 
 def private_dir(path: str | os.PathLike[str]) -> Path:

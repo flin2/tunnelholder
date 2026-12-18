@@ -235,7 +235,7 @@ def test_start_arguments(namespace, run_th, state, calls, kind, monkeypatch):
     (helper,) = [c["args"] for c in calls() if c["program"] == "agent namespace"]
     assert helper[: len(words)] == words
     record = holder.record()
-    assert record["record"] == record["interface_version"] == 2
+    assert record["record"] == record["interface_version"] == 3
     assert record["mode"] == "namespace"
     assert record["addresses"] == {ADDRESS: [ADDRESS]}
     assert record["helper"] == json.loads(ready.read_text(encoding="utf-8"))
@@ -561,7 +561,7 @@ def test_version_one_stops_as_system(holder, run_th, state, calls):
     legacy = {
         key: value
         for key, value in record.items()
-        if key not in {"mode", "helper", "addresses"}
+        if key not in {"mode", "helper", "addresses", "request"}
     }
     legacy.update(record=1, interface_version=1)
     path.write_text(json.dumps(legacy), encoding="utf-8")
@@ -579,7 +579,7 @@ def _report(holder, sections, context=None, *, hosts=(), probes=()):
     status, reply = holder.session(
         "report",
         payload={
-            "interface": 2,
+            "interface": 3,
             "context": context,
             "sections": sections,
             "tunnels": [],
@@ -605,6 +605,11 @@ def test_report_namespace_and_tunnels(namespace, run_th, calls):
                     "version": "9.12",
                 },
                 {
+                    "name": "openvpn",
+                    "path": str(holder.home / "bin/openvpn"),
+                    "version": "2.6.14",
+                },
+                {
                     "name": "tailscale",
                     "path": str(holder.home / "bin/tailscale"),
                     "version": "1.2.3",
@@ -619,7 +624,7 @@ def test_report_namespace_and_tunnels(namespace, run_th, calls):
         status, reply = holder.session(
             "report",
             payload={
-                "interface": 2,
+                "interface": 3,
                 "context": None,
                 "sections": ["tunnels"],
                 "tunnels": ["campus"],

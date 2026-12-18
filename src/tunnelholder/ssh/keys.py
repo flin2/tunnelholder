@@ -207,7 +207,7 @@ def key_unlock(ctx: "Context") -> None:
     output.out(f"Key {name!r} authorized for {duration}.")
 
 
-def key_lock(ctx: "Context") -> None:
+def key_lock(ctx: "Context") -> dict[str, str]:
     """Remove just the selected key from its agent if it is loaded."""
     name, key = _key(ctx)
     env = _socket_env(_selected_socket(ctx.config, ctx.env, name), ctx.env)
@@ -220,11 +220,13 @@ def key_lock(ctx: "Context") -> None:
     if fingerprint in identities:
         # Given the private half's path, ssh-add also removes FILE-cert.pub.
         run(["ssh-add", "-d", file], env=env, input="", timeout=_QUERY_TIMEOUT)
-        output.out(f"Key {name!r} locked.")
-    else:
+        if not ctx.json:
+            output.out(f"Key {name!r} locked.")
+    elif not ctx.json:
         output.out(f"Key {name!r} was not loaded.")
         if not identities:
             output.out(_NO_IDENTITIES)
+    return {"key": name}
 
 
 def key_state(

@@ -155,10 +155,12 @@ def agent_relay(ctx) -> None:
         None,
     )
     if carried is None:
-        raise SystemExit(
-            f"Host {host!r} is not carried by tunnel {name!r}. "
-            f"Run th tunnel up {name} --on {holder} --replace."
-        )
+        up = f"th tunnel up {name} --on {holder}"
+        if record["definition"].get("kind") == "openvpn":
+            fix = f"Run th tunnel down {name} --on {holder}, then {up}."
+        else:
+            fix = f"Run {up} --replace."
+        raise SystemExit(f"Host {host!r} is not carried by tunnel {name!r}. {fix}")
     helper, addresses = record["helper"], record["addresses"]
     assert helper is not None and addresses is not None
     pid, start = helper["pid"], helper["pid_start"]

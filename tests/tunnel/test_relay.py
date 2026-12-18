@@ -206,6 +206,46 @@ def test_refusals(th_env, state, run_th, running_tunnel, listener, fault):
     assert not select.select([server], [], [], 0)[0]
 
 
+def test_openvpn_refuses_an_uncarried_host(th_env, state, run_th, calls):
+    env, home = th_env
+    executable = home / "bin/openvpn"
+    pid_file = home / "campus.pid"
+
+    def processes(data):
+        pid = state.start_process(
+            data, [str(executable), "--dev", "th-a", "--writepid", str(pid_file)]
+        )
+        helper = state.start_process(data, ["namespace-openvpn"])
+        return int(pid), {"pid": int(helper), "pid_start": helper}
+
+    pid, helper = state.update(processes)
+    record = records.make_record(
+        {"name": "campus", "kind": "openvpn", "hosts": [_HOST]},
+        pid=pid,
+        executable=executable,
+        interface="th-a",
+        pid_file=pid_file,
+        log=home / "campus.log",
+        user="alice",
+        client="test",
+        mode="namespace",
+        helper=helper,
+        addresses={_HOST: ["127.0.0.1"]},
+        request="a" * 24,
+        env=env,
+    )
+    records.write(record, env)
+
+    result = run_th(*_command(22, host="other.example.edu"))
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        "Host 'other.example.edu' is not carried by tunnel 'campus'. "
+        "Run th tunnel down campus --on lab, then th tunnel up campus --on lab.\n"
+    )
+    assert calls() == []
+
+
 @pytest.mark.parametrize(
     "changes",
     [

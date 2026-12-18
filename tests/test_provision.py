@@ -21,6 +21,7 @@ default_holder = "vm"
 [holder.vm]
 kind = "lima"
 ssh_port = 2223
+{lima_options}
 
 [holder.office]
 kind = "ssh"
@@ -51,6 +52,16 @@ host = "100.64.0.9"
 tunnel = "tailnet"
 routes = ["vm"]
 """
+_OPENVPN = """
+[tunnel.provider]
+kind = "openvpn"
+config = "/example/provider.ovpn"
+
+[destination.login]
+host = "login.example.org"
+tunnel = "provider"
+routes = ["vm"]
+"""
 _APK = "sudo -n apk add openconnect vpn-slice bind-tools"
 # A stanza of the user's own for the Lima alias, read before the generated ones.
 _OTHER_VM = "Host vm\n    HostName office.example.org\n    Port 2202\n\n"
@@ -62,8 +73,20 @@ def configure(th_env):
     path = paths.config_path(env)
     path.parent.mkdir(parents=True)
 
-    def load(route="vm", user_ssh="", generated=True, extra=""):
-        path.write_text(_CONFIG.format(route=route) + extra, encoding="utf-8")
+    def load(
+        route="vm",
+        user_ssh="",
+        generated=True,
+        extra="",
+        *,
+        kind="anyconnect",
+        network=None,
+    ):
+        lima_options = f'network = "{network}"\n' if network else ""
+        text = _CONFIG.format(route=route, lima_options=lima_options).replace(
+            'kind = "anyconnect"', f'kind = "{kind}"'
+        )
+        path.write_text(text + extra, encoding="utf-8")
         config = load_config(path, env=env)
         # ssh -G reads this file through -F, as after th ssh install.
         ssh = paths.ssh_config_path(env)
@@ -97,9 +120,12 @@ def _hello(interface_version=interface.INTERFACE_VERSION, version=__version__):
     return json.dumps({"interface": interface_version, "version": version}) + "\n"
 
 
-def _lima_replies(config, env):
+def _lima_replies(config, env, *, apk=_APK):
     return {
-        _remote(_APK): {},
+        _remote(provision._CHRONY_PROVISION): {"read_stdin": True},
+        _remote(apk): {},
+        _remote(provision._TUN_INSTALL): {},
+        _remote(provision._TUN_ENABLE): {},
         _remote(provision._FIREWALL_INSTALL): {"read_stdin": True},
         _remote(provision._LIMA_INSTALL): {"read_stdin": True},
         interface.session_args(config, "vm", "hello", env=env)[-1]: {
@@ -108,8 +134,8 @@ def _lima_replies(config, env):
     }
 
 
-def _loopback_install(loopback_holder):
-    home = loopback_holder("office.example.org")
+def _loopback_install(loopback_holder, alias="office.example.org"):
+    home = loopback_holder(alias)
     # The loopback's PATH contains only its fixture directories.
     for name in ("cat", "chmod", "mkdir", "mktemp", "mv", "rm", "tee"):
         (home / "bin" / name).symlink_to(shutil.which(name))
@@ -200,11 +226,22 @@ def test_archive_varies_only_by_first_line(th_env):
         )
 
 
-@pytest.mark.parametrize("route", ["vm", "office"])
-def test_lima_provision(th_env, configure, state, calls, run_th, route):
+@pytest.mark.parametrize("kind", ["anyconnect", "globalprotect"])
+@pytest.mark.parametrize(
+    "route, openvpn, apk",
+    [
+        ("office", False, None),
+        ("vm", False, _APK),
+        ("office", True, "sudo -n apk add openvpn"),
+        ("vm", True, _APK + " openvpn"),
+    ],
+)
+def test_lima_provision(
+    th_env, configure, state, calls, run_th, kind, route, openvpn, apk
+):
     env, _ = th_env
-    config = configure(route)
-    replies = _lima_replies(config, env)
+    config = configure(route, extra=_OPENVPN if openvpn else "", kind=kind)
+    replies = _lima_replies(config, env, apk=apk or _APK)
     state.update(lambda data: data["hosts"].update(vm=replies))
     target, options = interface.ssh_options(config, "vm", env=env)
     with provision.build_archive(env) as archive:
@@ -213,7 +250,11 @@ def test_lima_provision(th_env, configure, state, calls, run_th, route):
     result = run_th("holder", "provision")
     assert result.returncode == 0, result.stderr
     commands = _commands(calls)
-    assert commands[:-3] == ([_APK] if route == "vm" else [])
+    setup = [provision._CHRONY_PROVISION]
+    if apk:
+        setup += [apk, provision._TUN_INSTALL, provision._TUN_ENABLE]
+        assert "-n" in _ssh_calls(calls)[2]["args"]
+    assert commands[:-3] == setup
     firewall, install, hello = commands[-3:]
     assert firewall.index("sudo -n nft -c -f") < firewall.index(
         "sudo -n install -m 644"
@@ -233,11 +274,102 @@ def test_lima_provision(th_env, configure, state, calls, run_th, route):
         end = args.index("--")
         assert args[end - len(options) : end] == options
         assert args[end + 1] == target == "vm"
-    firewall_call, copy_call, hello_call = _ssh_calls(calls)[-3:]
+    chrony_call, *_, firewall_call, copy_call, hello_call = _ssh_calls(calls)
+    assert chrony_call["stdin"].encode() == (
+        files("tunnelholder.guest").joinpath("chrony.sh").read_bytes()
+    )
     assert firewall_call["stdin"].encode() == _FIREWALL
     assert copy_call["stdin_sha256"] == digest
     assert "stdin" not in copy_call
     assert "-n" in hello_call["args"]
+
+
+def test_lima_provision_requires_usable_tun(th_env, configure, state, calls, run_th):
+    env, _ = th_env
+    replies = _lima_replies(configure(), env)
+    replies[_remote(provision._TUN_ENABLE)] = {"code": 42}
+    state.update(lambda data: data["hosts"].update(vm=replies))
+
+    result = run_th("holder", "provision", "vm")
+    assert result.returncode == 1
+    assert "Lima holder 'vm' has no usable /dev/net/tun for VPNs." in result.stderr
+    assert "guest user can open /dev/net/tun" in result.stderr
+    assert _commands(calls)[-1] == provision._TUN_ENABLE
+
+
+@pytest.mark.parametrize("device", ["loaded", "loadable", "unusable"])
+def test_lima_tun_enable(loopback_holder, state, device):
+    home = _loopback_install(loopback_holder, "vm")
+    config = home / "etc/modules-load.d"
+    config.mkdir(parents=True)
+    other = config / "site.conf"
+    other.write_text("other-module\n", encoding="utf-8")
+    tun = config / "tunnelholder-tun.conf"
+
+    # Stand in for a guest where modprobe may expose a working device.
+    script = provision._TUN_ENABLE.replace(
+        provision._TUN_PROBE, '[ -f "$HOME/tun-ready" ] || return 42'
+    )
+    marker = home / "tun-ready"
+    if device == "loaded":
+        marker.touch()
+    modprobe = home / "bin/modprobe"
+    action = ': > "$HOME/tun-ready"' if device == "loadable" else ":"
+    modprobe.write_text(
+        f'#!/bin/sh -eu\n[ "$*" = tun ]\nprintf "tun\\n" >> "$HOME/loaded"\n{action}\n',
+        encoding="utf-8",
+    )
+    modprobe.chmod(0o755)
+    expected_status = 42 if device == "unusable" else 0
+    for _ in range(2):
+        result = _run_script(home, provision._TUN_INSTALL, b"")
+        assert result.returncode == 0, result.stderr
+        assert tun.read_bytes() == b"tun\n"
+        assert tun.stat().st_mode & 0o777 == 0o644
+        result = _run_script(home, script, b"")
+        assert result.returncode == expected_status, result.stderr
+    assert state.load()["runlevels"] == {"boot": ["modules"]}
+    assert other.read_text(encoding="utf-8") == "other-module\n"
+    loads = home / "loaded"
+    if device == "loaded":
+        assert not loads.exists()
+    else:
+        assert loads.read_text(encoding="utf-8") == "tun\n" * (
+            1 if marker.exists() else 2
+        )
+
+
+@pytest.mark.parametrize("fail_service", [False, True])
+def test_vz_nat_provision_installs_inactive_bridge(
+    th_env, configure, loopback_holder, state, calls, run_th, fail_service
+):
+    env, _ = th_env
+    config = configure("office", network="vz-nat")
+    home = _loopback_install(loopback_holder, "vm")
+    replies = _lima_replies(config, env)
+    state.update(lambda data: data["hosts"]["vm"].update(replies))
+    service = home / "etc/init.d/tunnelholder-bridge"
+    if fail_service:
+        service.parent.parent.mkdir()
+        service.parent.touch()
+
+    result = run_th("holder", "provision")
+    if fail_service:
+        assert result.returncode == 1
+        assert "install /etc/init.d/tunnelholder-bridge" in result.stderr
+        assert not service.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+    guest = files("tunnelholder.guest")
+    program = home / "usr/local/sbin/tunnelholder-bridge"
+    assert program.read_bytes() == guest.joinpath("bridge.py").read_bytes()
+    assert program.stat().st_mode & 0o777 == 0o755
+    if not fail_service:
+        assert service.read_bytes() == guest.joinpath("bridge.openrc").read_bytes()
+        assert service.stat().st_mode & 0o777 == 0o755
+    assert not any(
+        call["program"] in {"apk", "rc-service", "rc-update"} for call in calls()
+    )
 
 
 @pytest.mark.parametrize("generated", [True, False])
@@ -459,6 +591,7 @@ def test_tailnet_added_after_create(configure, loopback_holder, state, calls, ru
         (home / "bin" / tool).symlink_to(shutil.which(tool))
     configure("office", extra=_TAILNET)
     replies = {
+        _remote(provision._CHRONY_PROVISION): {"read_stdin": True},
         _remote(provision._FIREWALL_INSTALL): {"read_stdin": True},
         # The guest's updater would download Tailscale.
         _remote(provision._TAILSCALE_ENABLE): {},
@@ -488,7 +621,8 @@ def test_tailnet_added_after_create(configure, loopback_holder, state, calls, ru
     assert updater.read_bytes() == guest.joinpath("tailscale-update").read_bytes()
     assert updater.stat().st_mode & 0o777 == 0o755
     sessions = _commands(calls)
-    assert sessions[sessions.index(provision._FIREWALL_INSTALL) :] == [
+    assert sessions[sessions.index(provision._CHRONY_PROVISION) :] == [
+        provision._CHRONY_PROVISION,
         provision._FIREWALL_INSTALL,
         provision._file_install("/etc/init.d/tailscale", "755"),
         provision._file_install(_UPDATER, "755"),
@@ -654,7 +788,7 @@ def test_status_reports_another_interface(th_env, configure, run_th, state):
     assert result.returncode == 0, result.stderr
     assert result.stdout == "office: reachable\n"
     assert result.stderr.splitlines() == [
-        "Holder 'office' does not speak interface 2. "
+        "Holder 'office' does not speak interface 3. "
         "It reports TunnelHolder 0.1.1, interface 1.",
         "th holder provision office",
     ]

@@ -160,6 +160,9 @@ def test_accessors_only_apply_overrides_in_test_mode(th_env, tmp_path):
     env, home = th_env
     env = {**env, "TUNNELHOLDER_TEST_WAIT": "0.25"}
     assert paths.proc_root(env) == (home / "proc").resolve()
+    assert paths.lock_interval(0.05, env) == 0.05
+    env["TUNNELHOLDER_TEST_LOCK_INTERVAL"] = "1.5"
+    assert paths.lock_interval(0.05, env) == 1.5
     assert paths.wait_limit(10, env) == 0.25
 
     env["TUNNELHOLDER_TEST_PROC"] = str(tmp_path)
@@ -170,6 +173,7 @@ def test_accessors_only_apply_overrides_in_test_mode(th_env, tmp_path):
     env["TUNNELHOLDER_TEST"] = "0"
     assert paths.proc_root(env) == Path("/proc")
     assert paths.wait_limit(10, env) == 10
+    assert paths.lock_interval(0.05, env) == 0.05
 
 
 def test_test_switch_variables_are_only_read_in_paths():
@@ -190,6 +194,7 @@ def test_test_switch_variables_are_only_read_in_paths():
     assert found == {
         "paths.py": {
             "TUNNELHOLDER_TEST",
+            "TUNNELHOLDER_TEST_LOCK_INTERVAL",
             "TUNNELHOLDER_TEST_NETNS",
             "TUNNELHOLDER_TEST_PROC",
             "TUNNELHOLDER_TEST_START",

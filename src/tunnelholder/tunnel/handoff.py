@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import os
 import re
@@ -18,9 +19,10 @@ from threading import Thread
 from typing import TYPE_CHECKING
 
 from .. import output, paths, run
-from ..errors import ActionFailed, Problem
+from ..errors import ActionFailed, ConfigError, Problem
 from ..holder import interface
-from . import login
+from ..holder.provision import require_lima_tun
+from . import answer, credentials, login, ovpn
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -95,7 +97,9 @@ def _fifo_path(body: dict, request_id: str, env: Mapping[str, str]) -> Path:
     return directory / f"{body['tunnel']['name']}.{request_id}"
 
 
-def _read_output(fd: int, deadline: float | None, *, start=None) -> bytes:
+def _read_output(
+    fd: int, deadline: float | None, *, start=None, watch_hangup: bool = False
+) -> bytes:
     data = bytearray()
     while start is None or start.poll() is None:
         if deadline is None:
@@ -106,6 +110,10 @@ def _read_output(fd: int, deadline: float | None, *, start=None) -> bytes:
                 raise _failure(
                     "login-timeout", "Timed out waiting for the login result."
                 )
+        if watch_hangup:
+            if run.output_hung_up():
+                raise _Cancelled
+            wait = min(wait, _POLL)
         # Not poll: on macOS it is built on kqueue, which gives a FIFO's reader no
         # event when the last writer closes, so the end of the result never came.
         if not select.select([fd], [], [], max(0.001, wait))[0]:
@@ -155,9 +163,12 @@ def start_tunnel(body: dict, result: login.LoginResult, env: Mapping[str, str]) 
         if child.returncode:
             raise _failure("test-start", "The test start program failed.")
         return
-    from . import openconnect
+    from . import openconnect, openvpn
 
-    openconnect.start(body, result, env)
+    if body["tunnel"]["kind"] == "openvpn":
+        openvpn.start(body, result, env)
+    else:
+        openconnect.start(body, result, env)
 
 
 def holder_start(request_id: str, env: Mapping[str, str] = os.environ) -> None:
@@ -194,14 +205,17 @@ def holder_start(request_id: str, env: Mapping[str, str] = os.environ) -> None:
                 deadline = time.monotonic() + paths.wait_limit(_READ_WAIT, env)
                 # A feed can open immediately after ready returns.
                 interface.mark_request(request_id, "sudo-passed", env)
-                raw = _read_output(stream.fileno(), deadline)
-            if not raw:
+                raw = _read_output(
+                    stream.fileno(), deadline, watch_hangup=not os.isatty(1)
+                )
+            if not raw and body["tunnel"]["kind"] != "openvpn":
                 raise _failure("login-empty", "The login window was closed.")
 
             result = login.parse(raw, body["tunnel"])
             with _signals(signal.SIG_IGN, (signal.SIGINT, signal.SIGHUP)):
                 if system:
                     _sudo(["-n", "-v"], env)
+                body["request"] = request_id
                 start_tunnel(body, result, env)
     except _Cancelled:
         raise _failure("interrupted", _INTERRUPTED) from None
@@ -320,6 +334,7 @@ def _session(
     *,
     kind=None,
     tailnet_start_timeout=None,
+    no_input=False,
     **kwargs,
 ):
     argv = interface.session_args(
@@ -329,8 +344,13 @@ def _session(
         argument,
         kind=kind,
         tailnet_start_timeout=tailnet_start_timeout,
+        no_input=no_input,
         env=env,
     )
+    if no_input and verb in {"start", "stop"}:
+        kwargs["stdin"] = subprocess.DEVNULL
+        if config.holders[holder_name].kind == "local":
+            env = interface.local_start_stop_env(env)
     executable = None
     if argv[0] == "ssh":
         executable = run.find_program("ssh", env=env)
@@ -404,12 +424,14 @@ class _TerminalDiagnostics:
         return ActionFailed(problems) if problems else None
 
     def replay(self) -> None:
-        _write_terminal(sys.stdout, self.stdout)
+        _write_terminal(output.relay_stream(), self.stdout)
         _write_terminal(sys.stderr, self.stderr)
 
 
 @contextmanager
-def _terminal_session(config, holder_name, verb, argument, env, **options):
+def _terminal_session(
+    config, holder_name, verb, argument, env, *, no_input=False, **options
+):
     diagnostics = _TerminalDiagnostics()
     with ExitStack() as cleanup:
         child = cleanup.enter_context(
@@ -421,11 +443,12 @@ def _terminal_session(config, holder_name, verb, argument, env, **options):
                 env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                no_input=no_input,
                 **options,
             )
         )
         for source, destination, diagnostic in (
-            (child.stdout, sys.stdout, diagnostics.stdout),
+            (child.stdout, output.relay_stream(), diagnostics.stdout),
             (child.stderr, sys.stderr, diagnostics.stderr),
         ):
             reader = Thread(
@@ -438,10 +461,12 @@ def _terminal_session(config, holder_name, verb, argument, env, **options):
 
 
 def run_terminal_session(
-    config, holder_name, verb, argument, *, env, timeout=180, **options
+    config, holder_name, verb, argument, *, env, timeout=180, no_input=False, **options
 ):
     """Run a terminal session, raising its reported failure if it gave one."""
-    with _terminal_session(config, holder_name, verb, argument, env, **options) as (
+    with _terminal_session(
+        config, holder_name, verb, argument, env, no_input=no_input, **options
+    ) as (
         child,
         diagnostics,
     ):
@@ -500,7 +525,18 @@ def _login_result(definition, command, start, cancel, cleanup) -> bytes:
     return b""
 
 
-def _feed_session(config, holder_name, request_id, env, data, start, cancel, cleanup):
+def _feed_session(
+    config,
+    holder_name,
+    request_id,
+    env,
+    data,
+    start,
+    cancel,
+    cleanup,
+    *,
+    no_input=False,
+):
     """Send the login result and wait for the start if the holder received it."""
     with cancel.defer():
         feed = _session(
@@ -509,41 +545,54 @@ def _feed_session(config, holder_name, request_id, env, data, start, cancel, cle
             "feed",
             request_id,
             env,
+            no_input=no_input,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         cleanup.enter_context(feed)
         cleanup.callback(_end_feed, feed)
+        fd = feed.stdin.fileno()
+        os.set_blocking(fd, False)
     deadline = (
         time.monotonic()
         + paths.wait_limit(_OPEN_WAIT, env)
         + paths.wait_limit(_READ_WAIT, env)
         + 5
     )
-    sending_result = bool(data)
+    data = memoryview(data)
+    offset = 0
     while True:
-        try:
-            with cancel.defer():
-                feed.communicate(data, timeout=_POLL)
-                if sending_result and feed.returncode == 0:
-                    # A local holder shares the terminal's Ctrl-C and now ignores it.
-                    with _signals(signal.SIG_IGN):
-                        cancel.pending = False
-                        start.wait()
+        with cancel.defer():
+            if offset < len(data) and select.select([], [fd], [], _POLL)[1]:
+                try:
+                    offset += os.write(fd, data[offset:])
+                except BlockingIOError:
+                    pass
+                except BrokenPipeError:
+                    offset = len(data)
+            if offset == len(data):
+                feed.stdin.close()
+                try:
+                    status = feed.wait(timeout=_POLL)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    if data and status == 0:
+                        # The local holder now ignores the terminal's Ctrl-C.
+                        with _signals(signal.SIG_IGN):
+                            cancel.pending = False
+                            start.wait()
+                    elif data and status and start.poll() is None:
+                        # The cleanup ends the start, which would wait for its limit.
+                        raise _failure(
+                            "feed-failed", "Could not send the login result."
+                        )
                     return
-            if sending_result and feed.returncode and start.poll() is None:
-                # The cleanup ends the start, which would wait for its limit.
-                raise _failure("feed-failed", "Could not send the login result.")
+        if start.poll() is not None:
             return
-        except subprocess.TimeoutExpired:
-            data = None
-            if start.poll() is not None:
-                return
-            if time.monotonic() >= deadline:
-                raise _failure(
-                    "feed-timeout", "Timed out sending the login result."
-                ) from None
+        if time.monotonic() >= deadline:
+            raise _failure("feed-timeout", "Timed out sending the login result.")
 
 
 def _refused_request(reply: dict, name: str, holder: str) -> ActionFailed:
@@ -560,17 +609,118 @@ def _refused_request(reply: dict, name: str, holder: str) -> ActionFailed:
             for problem in problems
         )
     ):
+        down = f"th tunnel down {name} --on {holder}"
+        fixes = {
+            "tunnel-other-mode": down,
+            "openvpn-replace": f"{down}, then th tunnel up {name} --on {holder}",
+        }
         return ActionFailed(
-            Problem(
-                problem["code"],
-                problem["message"],
-                f"th tunnel down {name} --on {holder}"
-                if problem["code"] == "tunnel-other-mode"
-                else problem["fix"],
-            )
-            for problem in problems
+            Problem(p["code"], p["message"], fixes.get(p["code"], p["fix"]))
+            for p in problems
         )
     return _failure("request-failed", "The holder refused the tunnel request.")
+
+
+def _request(config, holder_name, tunnel_name, payload, env, *, no_input):
+    status, reply = interface.run_session(
+        config,
+        holder_name,
+        "request",
+        payload=payload,
+        no_input=no_input,
+        env=env,
+    )
+    if reply is None:
+        raise _failure("holder-reply", "The holder returned an invalid request reply.")
+    if status:
+        raise _refused_request(reply, tunnel_name, holder_name)
+    return reply
+
+
+def _running_note(name, holder, openvpn):
+    up = f"th tunnel up {name} --on {holder}"
+    if openvpn:
+        fix = f"Run th tunnel down {name} --on {holder}, then {up}, to restart it."
+    else:
+        fix = f"Run {up} --replace to replace it."
+    output.note(f"Tunnel {name!r} is already running. {fix}")
+
+
+def _helper_record(config, holder, name, env, **options):
+    status, report = interface.run_session(
+        config,
+        holder,
+        "report",
+        payload={
+            "interface": interface.INTERFACE_VERSION,
+            "sections": ["tunnels"],
+            "context": None,
+            "tunnels": [name],
+            "hosts": [],
+            "probes": [],
+        },
+        read_only=True,
+        env=env,
+        **options,
+    )
+    if status or report is None or not isinstance(report.get("tunnels"), list):
+        return None
+    for entry in report["tunnels"]:
+        if (
+            isinstance(entry, dict)
+            and entry.get("name") == name
+            and entry.get("process") == "running"
+        ):
+            record = entry.get("record")
+            break
+    else:
+        return None
+    if not isinstance(record, dict):
+        return None
+    definition, request = record.get("definition"), record.get("request")
+    if (
+        not isinstance(definition, dict)
+        or definition.get("kind") != "openvpn"
+        or definition.get("credentials") != "client"
+        or not isinstance(request, str)
+        or interface._ID.fullmatch(request) is None
+    ):
+        return None
+
+    return record
+
+
+def _resume_helper(
+    config, holder, name, tunnel, profile, remotes, env, cancel, collected, *, no_input
+):
+    record = _helper_record(config, holder, name, env, no_input=no_input)
+    if record is None or record["definition"].get("remotes") != remotes:
+        return False
+    request = record["request"]
+    previous, state = answer.helper_snapshot(holder, name, env, request=request)
+    ask_code = previous is not None and state == "waiting for a code"
+    if previous is not None and (not ask_code or profile.challenge is None):
+        return False
+    if collected is None:
+        collected, _ = credentials.collect(
+            name,
+            tunnel,
+            profile.challenge,
+            env=env,
+            defer=cancel.defer,
+            ask_code=ask_code,
+            no_input=no_input,
+        )
+    elif not ask_code:
+        collected = dataclasses.replace(collected, code=None)
+    with cancel.defer():
+        if previous is not None:
+            answer.stop_helper(holder, name, env, expected=previous)
+        answer.start_helper(
+            config, holder, name, collected, request, env, no_input=no_input
+        )
+    output.note(f"Password helper started for {name!r}.")
+    return True
 
 
 def client_start(
@@ -579,62 +729,151 @@ def client_start(
     holder_name: str,
     *,
     replace: bool,
+    no_input: bool = False,
     env: Mapping[str, str] = os.environ,
 ) -> int:
     """Run the client side and return the exit status for the CLI to propagate."""
     if paths.test_enabled() and not paths.test_enabled(env):
         env = {**env, **paths.switch_env()}
-    if sys.platform.startswith("linux") and not (
-        env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")
+    tunnel = config.tunnels.get(tunnel_name)
+    is_openvpn = tunnel is not None and tunnel.kind == "openvpn"
+    if (
+        not is_openvpn
+        and sys.platform.startswith("linux")
+        and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
     ):
         raise _failure("no-display", "Run this command from a client with a desktop.")
     try:
         with _operation() as (cancel, cleanup):
+            profile = None
+            if is_openvpn:
+                assert tunnel is not None and tunnel.config is not None
+                profile = ovpn.read_profile(tunnel.config)
             payload = interface.request_payload(
-                config, tunnel_name, holder_name, replace=replace
+                config,
+                tunnel_name,
+                holder_name,
+                replace=replace,
+                remotes=profile.remotes if profile is not None else None,
+                asks_credentials=profile.credentials if profile is not None else True,
             )
-            # A missing helper stops before any session or sudo prompt.
-            helper = login.helper_command(payload["tunnel"], env=env, resources=cleanup)
-            interface.check_hello(config, holder_name, env=env)
-            status, reply = interface.run_session(
-                config, holder_name, "request", payload=payload, env=env
-            )
-            if reply is None:
-                raise _failure(
-                    "holder-reply", "The holder returned an invalid request reply."
+            if profile is None:
+                # A missing helper stops before any session or sudo prompt.
+                helper = login.helper_command(
+                    payload["tunnel"], env=env, resources=cleanup
                 )
-            if status:
-                raise _refused_request(reply, tunnel_name, holder_name)
-            if reply.get("running") is True and not replace:
-                output.note(
-                    f"Tunnel {tunnel_name!r} is already running. "
-                    f"Run th tunnel up {tunnel_name} --on {holder_name} --replace "
-                    "to replace it."
-                )
-                return 0
+            interface.check_hello(config, holder_name, no_input=no_input, env=env)
+            requested = time.monotonic()
+            attach = payload["tunnel"].get("credentials") == "client"
+            collected = None
 
-            request_id = reply.get("request")
+            def request_start():
+                reply = _request(
+                    config, holder_name, tunnel_name, payload, env, no_input=no_input
+                )
+                if reply.get("running") is True and not replace:
+                    if profile is None or not _resume_helper(
+                        config,
+                        holder_name,
+                        tunnel_name,
+                        tunnel,
+                        profile,
+                        payload["tunnel"]["remotes"],
+                        env,
+                        cancel,
+                        collected,
+                        no_input=no_input,
+                    ):
+                        _running_note(tunnel_name, holder_name, is_openvpn)
+                    return None
+                request_id = reply.get("request")
+                if (
+                    request_id is not None
+                    and config.holders[holder_name].kind == "lima"
+                ):
+                    require_lima_tun(config, holder_name, env, no_input=no_input)
+                return request_id
+
+            request_id = request_start()
+            if request_id is None:
+                return 0
+            data = b""
+            if profile is not None:
+                username = password = None
+                if profile.credentials:
+                    assert tunnel is not None
+                    collected, password = credentials.collect(
+                        tunnel_name,
+                        tunnel,
+                        profile.challenge,
+                        env=env,
+                        defer=cancel.defer,
+                        no_input=no_input,
+                    )
+                    username = collected.username
+                result = login.LoginResult(
+                    "openvpn",
+                    {
+                        "profile": profile.text,
+                        "username": username,
+                        "password": password,
+                    },
+                )
+                try:
+                    data = login.canonical(result)
+                except ActionFailed as failure:
+                    raise ConfigError(failure.problems) from None
+                if len(data) > _MAX_RESULT:
+                    raise ConfigError(
+                        Problem("openvpn-config", "OpenVPN login output exceeds 1 MiB.")
+                    )
+                # Leave time for the start session to claim the request on the holder.
+                if profile.credentials and time.monotonic() - requested >= (
+                    0.9 * paths.wait_limit(interface._WAIT, env)
+                ):
+                    request_id = request_start()
+                    if request_id is None:
+                        return 0
+            if no_input and attach and config.holders[holder_name].kind != "local":
+                previous, _ = answer.helper_snapshot(holder_name, tunnel_name, env)
+                if previous is not None and previous[2] != request_id:
+                    # A replacement helper needs this shared report to verify its start.
+                    interface.session_args(
+                        config,
+                        holder_name,
+                        "report",
+                        read_only=True,
+                        batch=True,
+                        no_input=True,
+                        env=env,
+                    )
             with cancel.defer():
                 start, diagnostics = cleanup.enter_context(
-                    _terminal_session(config, holder_name, "start", request_id, env)
+                    _terminal_session(
+                        config, holder_name, "start", request_id, env, no_input=no_input
+                    )
                 )
             try:
                 status, _ = interface.run_session(
-                    config, holder_name, "ready", request_id, env=env
+                    config, holder_name, "ready", request_id, no_input=no_input, env=env
                 )
             except ActionFailed as failure:
-                if any(p.code == "holder-version" for p in failure.problems):
+                if any(
+                    p.code in {"holder-version", "no-input-confirm"}
+                    for p in failure.problems
+                ):
                     raise
                 status = 1
             ready = status == 0
             login_failure = None
             if ready and start.poll() is None:
-                try:
-                    data = _login_result(
-                        payload["tunnel"], helper, start, cancel, cleanup
-                    )
-                except ActionFailed as failure:
-                    login_failure, data = failure, b""
+                if profile is None:
+                    try:
+                        data = _login_result(
+                            payload["tunnel"], helper, start, cancel, cleanup
+                        )
+                    except ActionFailed as failure:
+                        login_failure, data = failure, b""
                 try:
                     if start.poll() is None:
                         _feed_session(
@@ -646,6 +885,7 @@ def client_start(
                             start,
                             cancel,
                             cleanup,
+                            no_input=no_input,
                         )
                 except ActionFailed:
                     if login_failure:
@@ -656,6 +896,17 @@ def client_start(
             raise login_failure
         if ready and status == 0:
             diagnostics.replay()
+            if attach:
+                with _operation() as (cancel, _), cancel.defer():
+                    answer.start_helper(
+                        config,
+                        holder_name,
+                        tunnel_name,
+                        dataclasses.replace(collected, code=None),
+                        request_id,
+                        env,
+                        no_input=no_input,
+                    )
             return 0
         # Cancelling a start that never became ready can itself produce an interruption.
         if (failure := diagnostics.failure()) and (

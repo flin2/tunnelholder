@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+description="Maintain the preferred DHCP bridge with VZ NAT fallback"
+command=/usr/local/sbin/tunnelholder-bridge
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+
+depend() {
+    after networking dhcpcd
+}

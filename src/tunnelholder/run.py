@@ -1,14 +1,78 @@
 """Run external programs with explicit arguments and time limits."""
 
+import errno
+import fcntl
 import os
 import pwd
+import select
 import shutil
+import signal
 import subprocess
-from collections.abc import Mapping, Sequence
+import termios
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from . import paths
 from .errors import ActionFailed, Problem
+
+SSH_BATCH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+
+
+def _detach_terminal() -> None:
+    flags = os.O_RDWR | os.O_NOCTTY
+    try:
+        terminal = os.open("/dev/tty", flags)
+    except OSError as error:
+        if error.errno == errno.ENXIO:
+            return
+        raise
+    try:
+        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            fcntl.ioctl(terminal, termios.TIOCNOTTY)
+        finally:
+            signal.signal(signal.SIGHUP, previous)
+    finally:
+        os.close(terminal)
+
+    try:
+        remaining = os.open("/dev/tty", flags)
+    except OSError as error:
+        if error.errno == errno.ENXIO:
+            return
+        raise
+    os.close(remaining)
+    raise OSError("The controlling terminal is still attached.")
+
+
+def no_input() -> None:
+    """Give up the controlling terminal and disable askpass for this invocation."""
+    try:
+        _detach_terminal()
+    except OSError:
+        raise ActionFailed(
+            Problem(
+                "no-input-terminal",
+                "--no-input could not give up the controlling terminal.",
+                "Run the command without a controlling terminal, as a graphical "
+                "front end does, or without --no-input.",
+            )
+        ) from None
+    os.environ["SSH_ASKPASS_REQUIRE"] = "never"
+    os.environ.pop("SUDO_ASKPASS", None)
+
+
+def output_hung_up() -> bool:
+    """Check for a closed reader on a holder session's output."""
+    if os.isatty(1):
+        return False
+    poller = select.poll()
+    # On macOS a zero mask installs no filter to report a pipe hangup.
+    poller.register(1, select.POLLOUT)
+    return any(
+        events & (select.POLLHUP | select.POLLERR) for _, events in poller.poll(0)
+    )
 
 
 def run(
@@ -16,12 +80,15 @@ def run(
     *,
     timeout: float,
     input: str | bytes | None = None,
+    stdin: int | None = None,
     env: Mapping[str, str] | None = None,
     capture: bool = True,
+    stdout: TextIO | None = None,
     check: bool = True,
     text: bool = True,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> subprocess.CompletedProcess:
-    """Run a program; bytes input or output needs `text=False`."""
+    """Run a program. Use `text=False` for bytes and `capture=False` to pass stdout."""
     program = os.fspath(argv[0])
     # A custom child environment must not leave the command's test mode.
     if env is not None and paths.test_enabled() and not paths.test_enabled(env):
@@ -32,16 +99,20 @@ def run(
             executable = find_program(program, env=os.environ if env is None else env)
             if executable is None:
                 raise FileNotFoundError(program)
-        return subprocess.run(
+        return runner(
             argv,
             executable=executable,
             timeout=timeout,
             input=input,
+            stdin=stdin,
             env=env,
             capture_output=capture,
+            stdout=stdout,
             check=check,
             shell=False,
             text=text,
+            # SSH output can include paths in the filesystem's original bytes.
+            errors="surrogateescape" if capture and text else None,
         )
     except FileNotFoundError as failure:
         raise ActionFailed(

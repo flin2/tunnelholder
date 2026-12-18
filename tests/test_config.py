@@ -7,10 +7,10 @@ import tomllib
 from collections import Counter
 from importlib.resources import files
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from textwrap import dedent
 
 import pytest
+from conftest import _test_home
 
 from tunnelholder.config import duration_seconds, load_config, schema
 from tunnelholder.errors import ConfigError
@@ -23,9 +23,9 @@ def config_home(tmp_path):
     if sys.platform == "linux":
         # The working directory also serves as a short spelling of the isolated home.
         yield "/proc/self/cwd"
-    elif base := os.environ.get("TUNNELHOLDER_TEST_BASE"):
-        with TemporaryDirectory(prefix="th-", dir=base) as home:
-            yield home
+    elif os.environ.get("TUNNELHOLDER_TEST_BASE"):
+        with _test_home() as home:
+            yield str(home)
     else:
         yield str(tmp_path)
 
@@ -170,6 +170,117 @@ def test_defaults(config_cli):
         10,
     )
     assert config.ssh.identity_agent is None
+
+
+@pytest.mark.parametrize("credentials", ["client", "holder"])
+def test_openvpn_configuration_round_trip(config_cli, credentials):
+    path, env, run = config_cli
+    explicit_credentials = 'credentials = "holder"' if credentials == "holder" else ""
+    write_config(
+        path,
+        f"""
+        [holder.lab]
+        kind = "local"
+
+        [tunnel.office]
+        kind = "openvpn"
+        config = "~/vpn/office.ovpn"
+        password_command = ["pass", "show", "vpn"]
+        user = "alice@example.org"
+        interface = "tun-office"
+        extra_hosts = ["office.example.org"]
+        {explicit_credentials}
+        """,
+    )
+    tunnel = load_config(path, env).tunnels["office"]
+    assert tunnel.config == f"{env['HOME']}/vpn/office.ovpn"
+    assert tunnel.server is None
+    assert tunnel.credentials == credentials
+    assert tunnel.user == "alice@example.org"
+    assert tunnel.password_command == ("pass", "show", "vpn")
+    assert tunnel.interface == "tun-office"
+    assert tunnel.extra_hosts == ("office.example.org",)
+    result = run("show")
+    assert result.returncode == 0, result.stderr
+    shown = tomllib.loads(result.stdout)["tunnel"]["office"]
+    assert shown == {
+        "kind": "openvpn",
+        "config": tunnel.config,
+        "password_command": ["pass", "show", "vpn"],
+        "user": "alice@example.org",
+        "interface": "tun-office",
+        "extra_hosts": ["office.example.org"],
+        "credentials": credentials,
+    }
+    write_config(path, result.stdout)
+    assert load_config(path, env).tunnels["office"] == tunnel
+
+
+@pytest.mark.parametrize(
+    "kind, fields, field, code",
+    [
+        ("openvpn", "", "config", "missing-field"),
+        ("openvpn", 'server = "vpn.example.org"', "server", "field-for-kind"),
+        ("openvpn", 'config = "vpn/office.ovpn"', "config", "invalid-value"),
+        ("openvpn", "password_command = []", "password_command", "invalid-value"),
+        ("openvpn", 'password_command = [""]', "password_command", "invalid-value"),
+        ("openvpn", "password_command = [42]", "password_command", "invalid-type"),
+        (
+            "openvpn",
+            r'password_command = ["pass\u0000test"]',
+            "password_command",
+            "invalid-value",
+        ),
+        ("openvpn", 'credentials = "elsewhere"', "credentials", "invalid-value"),
+        ("openvpn", 'user = "alice example"', "user", "invalid-value"),
+        ("anyconnect", 'config = "/vpn/office.ovpn"', "config", "field-for-kind"),
+        ("anyconnect", 'credentials = "client"', "credentials", "field-for-kind"),
+        (
+            "anyconnect",
+            'password_command = ["pass"]',
+            "password_command",
+            "field-for-kind",
+        ),
+    ],
+)
+def test_invalid_openvpn_fields(config_cli, kind, fields, field, code):
+    path, env, _ = config_cli
+    existing = ""
+    if kind == "anyconnect":
+        existing = 'server = "vpn.example.org"'
+    elif field != "config":
+        existing = 'config = "/vpn/office.ovpn"'
+    write_config(
+        path,
+        f"""
+        [holder.lab]
+        kind = "local"
+
+        [tunnel.office]
+        kind = "{kind}"
+        {existing}
+        {fields}
+        """,
+    )
+    with pytest.raises(ConfigError) as failure:
+        load_config(path, env)
+    (problem,) = failure.value.problems
+    assert problem.code == code
+    assert f"tunnel.office.{field}" in problem.message
+    if field == "config" and code == "invalid-value":
+        assert (
+            problem.fix == 'Write the full path, such as config = "~/vpn/office.ovpn".'
+        )
+
+
+def test_openvpn_fields_are_absent_from_existing_tunnel_kinds(config_cli):
+    path, _, run = config_cli
+    path.parent.mkdir(parents=True)
+    path.write_bytes(EXAMPLE.read_bytes())
+    result = run("show")
+    assert result.returncode == 0, result.stderr
+    for tunnel in tomllib.loads(result.stdout)["tunnel"].values():
+        assert {"config", "password_command", "credentials"}.isdisjoint(tunnel)
 
 
 def test_vpn_mode_defaults_and_show(config_cli):

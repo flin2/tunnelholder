@@ -1,0 +1,13 @@
+# An OpenVPN profile on the client and a VPN tunnel in a Lima holder.
+[holder.office]
+kind = "lima"
+
+[tunnel.vpn]
+kind = "openvpn"
+config = "~/vpn/office.ovpn"
+
+[destination.server]
+host = "ssh.example.net"
+user = "alice"
+tunnel = "vpn"
+routes = ["office"]

@@ -93,3 +93,77 @@ netns.capability = capability
     result.assert_outcomes(**outcome)
     if reason:
         result.stdout.fnmatch_lines([f"SKIPPED*{reason}"])
+
+
+@pytest.mark.parametrize(
+    "version,openssl,ip,reason",
+    [
+        ("", "yes", "yes", "set TUNNELHOLDER_TEST_OPENVPN to run real OpenVPN tests"),
+        (
+            "2.5.11",
+            "yes",
+            "yes",
+            "TUNNELHOLDER_TEST_OPENVPN is not OpenVPN 2.6 or newer",
+        ),
+        ("2.6.14", "no", "yes", "openssl is not on PATH"),
+        ("2.6.14", "yes", "no", "ip is not in /usr/sbin or /sbin"),
+        ("2.6.14", "yes", "yes", None),
+        ("2.10", "yes", "yes", None),
+    ],
+)
+def test_openvpn_marker_gating(pytester, monkeypatch, version, openssl, ip, reason):
+    tests_dir = Path(__file__).resolve().parent
+    pytester.makefile(
+        ".toml", pyproject=(tests_dir.parent / "pyproject.toml").read_text()
+    )
+    pytester.makeconftest(
+        (tests_dir / "conftest.py").read_text()
+        + """
+from types import SimpleNamespace
+from tunnelholder.tunnel import netns
+
+def capability(env):
+    return {"available": True, "reason": None, "detail": None}
+
+netns.capability = capability
+sys = SimpleNamespace(platform="linux")
+
+original_which = shutil.which
+
+def which(tool, *args, **kwargs):
+    if tool == "ip" and kwargs.get("path") == "/usr/sbin:/sbin":
+        return "/usr/sbin/ip" if os.environ["MARKER_TEST_IP"] == "yes" else None
+    return original_which(tool, *args, **kwargs)
+
+shutil.which = which
+"""
+    )
+    marked_tests = pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.netns
+        @pytest.mark.openvpn
+        def test_real_openvpn():
+            pass
+        """
+    )
+    bindir = pytester.mkdir("bin")
+    monkeypatch.delenv("TUNNELHOLDER_TEST_OPENVPN", raising=False)
+    if version:
+        program = bindir / "openvpn"
+        program.write_text(f"#!/bin/sh\nprintf 'OpenVPN {version} (test)\\n'\nexit 1\n")
+        program.chmod(0o700)
+        monkeypatch.setenv("TUNNELHOLDER_TEST_OPENVPN", str(program))
+    if openssl == "yes":
+        program = bindir / "openssl"
+        program.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.setenv("MARKER_TEST_IP", ip)
+
+    result = pytester.runpytest_subprocess("-q", marked_tests.name)
+    if reason:
+        result.assert_outcomes(skipped=1)
+        result.stdout.fnmatch_lines([f"SKIPPED*{reason}"])
+    else:
+        result.assert_outcomes(passed=1)

@@ -286,7 +286,7 @@ def _requests(home):
     log = home / "reports.jsonl"
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     log.unlink()
-    assert all(row["interface"] == 2 for row in rows)
+    assert all(row["interface"] == 3 for row in rows)
     return rows
 
 
@@ -421,7 +421,10 @@ def test_namespace_health_reports(
     assert f"  TCP {host}:{port}: {'ok' if tcp_ok else 'no response'}" in office_section
     office_requests = _requests(office)
     assert [r["context"] for r in office_requests] == [None, "campus"]
-    assert [r["context"] for r in _requests(plain)] == [None]
+    assert [r["sections"] for r in _requests(plain)] == [
+        ["tunnels"],
+        ["routes", "probes"],
+    ]
     assert office_requests[0]["sections"] == ["tunnels"]
     assert not office_requests[0]["hosts"] and not office_requests[0]["probes"]
     assert office_requests[1]["hosts"] == [host]
@@ -435,7 +438,10 @@ def test_namespace_health_reports(
         ("plain", "up", "camp0"),
     ]
     assert _requests(office) == office_requests
-    assert [r["context"] for r in _requests(plain)] == [None]
+    assert [r["sections"] for r in _requests(plain)] == [
+        ["tunnels"],
+        ["routes", "probes"],
+    ]
 
     checked = _report(
         run_th,
@@ -521,7 +527,7 @@ def test_other_mode_report(th_env, mixed_holders, run_th, calls, mode):
         text = text.replace('vpn_mode = "namespace"', 'vpn_mode = "system"')
         (office / "bin/ip").unlink()
         running_mode = "namespace"
-        sections = [["tunnels", "routes", "probes"], ["tunnels"]]
+        sections = [["tunnels"]]
     path.write_text(text, encoding="utf-8")
     installed = run_th("ssh", "install")
     assert installed.returncode == 0, installed.stderr

@@ -10,7 +10,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
 
-from . import __version__, output, paths
+from . import __version__, output, paths, run
 from .errors import ActionFailed, Problem, TunnelHolderError
 
 
@@ -63,6 +63,9 @@ _GROUP_HELP = {
     "master": "persistent SSH connections",
 }
 _JSON = Option("--json", "write a JSON result")
+_NO_INPUT = Option(
+    "--no-input", "fail instead of prompting for a password or passphrase"
+)
 _ON = Option("--on", "use this holder instead of the configured default", "HOLDER")
 _HOLDER = Positional("name", "holder name (defaults to the configured holder)", "?")
 _TUNNEL = Positional("name", "tunnel name")
@@ -100,6 +103,7 @@ COMMANDS = (
         "print the configuration path",
         "tunnelholder.config.commands:path",
         "foundation/config",
+        options=(_JSON,),
         loads_config=False,
     ),
     Command(
@@ -117,6 +121,7 @@ COMMANDS = (
         "tunnelholder.holder.commands:start",
         "holders/lima",
         positionals=(_HOLDER,),
+        options=(_JSON,),
     ),
     Command(
         "holder",
@@ -125,6 +130,7 @@ COMMANDS = (
         "tunnelholder.holder.commands:stop",
         "holders/lima",
         positionals=(_HOLDER,),
+        options=(_JSON,),
     ),
     Command(
         "holder",
@@ -179,6 +185,8 @@ COMMANDS = (
             Option(
                 "--replace", "replace a running tunnel after the new login succeeds"
             ),
+            _JSON,
+            _NO_INPUT,
         ),
     ),
     Command(
@@ -188,7 +196,7 @@ COMMANDS = (
         "tunnelholder.tunnel.commands:down",
         "tunnels/openconnect",
         positionals=(_TUNNEL,),
-        options=(_ON,),
+        options=(_ON, _JSON, _NO_INPUT),
     ),
     Command(
         "tunnel",
@@ -197,6 +205,7 @@ COMMANDS = (
         "tunnelholder.tunnel.commands:status",
         "tunnels/openconnect",
         positionals=(Positional("name", "tunnel name to inspect", "?"),),
+        options=(Option("--on", "inspect only this holder", "HOLDER"),),
     ),
     Command(
         "ssh",
@@ -243,6 +252,7 @@ COMMANDS = (
         "tunnelholder.ssh.commands:key_lock",
         "ssh/keys",
         positionals=(_KEY,),
+        options=(_JSON,),
     ),
     Command(
         "key",
@@ -259,6 +269,7 @@ COMMANDS = (
         "tunnelholder.ssh.commands:master_up",
         "ssh/masters",
         positionals=(_ALIASES,),
+        options=(_JSON, _NO_INPUT),
     ),
     Command(
         "master",
@@ -267,6 +278,7 @@ COMMANDS = (
         "tunnelholder.ssh.commands:master_down",
         "ssh/masters",
         positionals=(_ALIASES,),
+        options=(_JSON,),
     ),
     Command(
         "master",
@@ -395,6 +407,38 @@ COMMANDS = (
         ),
         options=(Option("--holder", "holder name for diagnostics", "HOLDER"),),
         loads_config=False,
+        hidden=True,
+    ),
+    Command(
+        "agent",
+        "namespace-openvpn",
+        "run a namespace-mode OpenVPN helper",
+        "tunnelholder.tunnel.ovpn_netns:agent_namespace_openvpn",
+        "openvpn/helper",
+        positionals=(_TUNNEL,),
+        options=(Option("--ready", "absolute path of the ready file", "FILE"),),
+        loads_config=False,
+        hidden=True,
+    ),
+    Command(
+        "agent",
+        "credentials",
+        "relay one OpenVPN credential exchange",
+        "tunnelholder.tunnel.answer:agent_credentials",
+        "openvpn/answer",
+        positionals=(_TUNNEL,),
+        options=(Option("--request", "tunnel start request ID", "ID"),),
+        loads_config=False,
+        hidden=True,
+    ),
+    Command(
+        "agent",
+        "answer",
+        "answer OpenVPN credential questions",
+        "tunnelholder.tunnel.answer:agent_answer",
+        "openvpn/answer",
+        positionals=(_TUNNEL,),
+        options=(Option("--holder", "holder name", "HOLDER"),),
         hidden=True,
     ),
 )
@@ -556,6 +600,8 @@ def main(
             leaf.error(f"unrecognized arguments: {' '.join(unknown)}")
 
         with output.command_output(json_mode):
+            if getattr(args, "no_input", False):
+                run.no_input()
             paths.check_test_isolation()
             handler = _resolve_handler(entry)
             ctx = Context(

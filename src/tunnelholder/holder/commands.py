@@ -44,16 +44,24 @@ def create(ctx: "Context") -> None:
     provision(ctx)
 
 
-def start(ctx: "Context") -> None:
-    lima.start_instance(ctx.config, _holder_name(ctx), ctx.env)
+def start(ctx: "Context", *, restart: bool = False) -> dict[str, str]:
+    name = _holder_name(ctx)
+    lima.start_instance(ctx.config, name, ctx.env, restart=restart)
+    if not ctx.json:
+        output.out(f"{name}: Running, management SSH reachable.")
+    return {"holder": name}
 
 
-def stop(ctx: "Context") -> None:
-    lima.stop_instance(ctx.config, _holder_name(ctx), ctx.env)
+def stop(ctx: "Context") -> dict[str, str]:
+    name = _holder_name(ctx)
+    lima.stop_instance(ctx.config, name, ctx.env)
+    if not ctx.json:
+        output.out(f"{name}: Stopped.")
+    return {"holder": name}
 
 
 def restart(ctx: "Context") -> None:
-    lima.start_instance(ctx.config, _holder_name(ctx), ctx.env, restart=True)
+    start(ctx, restart=True)
 
 
 def status(ctx: "Context") -> None:

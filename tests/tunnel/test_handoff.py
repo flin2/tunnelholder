@@ -430,7 +430,7 @@ def test_no_replace_stops_before_login(setup, th_env, calls, monkeypatch, capfd)
 
     def running_reply(config, holder, verb, *args, **kwargs):
         if verb == "request":
-            return 0, {"interface": 2, "running": True, "request": "a" * 24}
+            return 0, {"interface": 3, "running": True, "request": "a" * 24}
         return run_session(config, holder, verb, *args, **kwargs)
 
     monkeypatch.setattr(interface, "run_session", running_reply)

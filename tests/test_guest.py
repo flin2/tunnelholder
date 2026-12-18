@@ -1,3 +1,4 @@
+import shlex
 import shutil
 import subprocess
 from dataclasses import replace
@@ -120,7 +121,7 @@ def test_guest_files_omit_old_instance_name():
 
 
 @pytest.mark.parametrize(
-    "script", ["tailscale-update", "tailscale.openrc", "firewall.openrc"]
+    "script", ["tailscale-update", "tailscale.openrc", "firewall.openrc", "chrony.sh"]
 )
 def test_guest_shell_syntax(script):
     result = subprocess.run(
@@ -132,6 +133,128 @@ def test_guest_shell_syntax(script):
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture
+def apply_chrony(th_env):
+    env, home = th_env
+    (home / "etc/chrony").mkdir(parents=True)
+    (home / "etc/conf.d").mkdir()
+    (home / "etc/conf.d/chronyd").write_text(
+        'CFGFILE="$HOME/etc/chrony/chrony.conf"\n', encoding="utf-8"
+    )
+    tools = {
+        "apk": '[ "$1" = info ] && [ "$2" = -e ]',
+        "chronyd": '[ "$1" = -p ] && [ "$2" = -f ] && exec cat "$3"',
+    }
+    for name, command in tools.items():
+        path = home / "bin" / name
+        path.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8")
+        path.chmod(0o700)
+
+    source = GUEST.joinpath("chrony.sh").read_text(encoding="utf-8")
+    script = source.replace("/etc/", '"$HOME"/etc/').replace("/run/", '"$HOME"/run/')
+
+    def apply(code=0):
+        result = subprocess.run(
+            ["sh", "-eu"],
+            env=env,
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == code, result.stderr
+
+    return apply
+
+
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_chrony_policy(th_env, state, calls, apply_chrony, running, custom):
+    _, home = th_env
+    config = home / "etc/chrony/chrony.conf"
+    previous = (
+        "pool pool.example.org iburst\n"
+        "initstepslew 10 pool.example.org\n"
+        "  # makestep 2.0 7"
+    )
+    if custom:
+        previous += "\n\tMaKeStEp\t0.5 3\n"
+    config.write_text(previous, encoding="utf-8")
+    config.chmod(0o640)
+    state.update(
+        lambda data: data["services"].update(
+            chronyd="started" if running else "stopped"
+        )
+    )
+
+    apply_chrony()
+    expected = previous if custom else previous + "\nmakestep 1.0 -1\n"
+    assert config.read_text(encoding="utf-8") == expected
+    assert config.stat().st_mode & 0o777 == 0o640
+    assert list(config.parent.iterdir()) == [config]
+    assert state.load()["runlevels"]["default"] == ["chronyd"]
+    assert state.load()["services"]["chronyd"] == "started"
+    first = config.stat()
+
+    apply_chrony()
+    assert config.read_text(encoding="utf-8") == expected
+    second = config.stat()
+    assert (second.st_ino, second.st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
+    actions = ["status"] if custom else []
+    if not running or not custom:
+        actions.extend(["restart", "status"])
+    actions.append("status")
+    assert [call["args"] for call in calls() if call["program"] == "rc-service"] == [
+        ["chronyd", action] for action in actions
+    ]
+
+
+def test_chrony_retries_failed_restart_on_active_config(
+    th_env, state, calls, apply_chrony
+):
+    _, home = th_env
+    stock = home / "etc/chrony/chrony.conf"
+    stock.write_text("makestep 2 3\n", encoding="utf-8")
+    active = home / "etc/chrony/active.conf"
+    active.touch()
+    (home / "etc/conf.d/chronyd").write_text(
+        f"CFGFILE={shlex.quote(str(active))}\nPATH=/unused\n", encoding="utf-8"
+    )
+    state.update(
+        lambda data: (
+            data["services"].update(chronyd="started"),
+            data["replies"].update({"rc-service chronyd restart": [{"code": 11}]}),
+        )
+    )
+
+    apply_chrony(code=11)
+    apply_chrony()
+    apply_chrony()
+    assert stock.read_text(encoding="utf-8") == "makestep 2 3\n"
+    assert active.read_text(encoding="utf-8") == "\nmakestep 1.0 -1\n"
+    assert [call["args"] for call in calls() if call["program"] == "rc-service"] == [
+        ["chronyd", "restart"]
+    ] * 2 + [["chronyd", "status"]] * 2
+
+
+def test_chrony_detects_crash_after_restart(th_env, state, calls, apply_chrony):
+    _, home = th_env
+    (home / "etc/chrony/chrony.conf").write_text("makestep 2 3\n", encoding="utf-8")
+    state.update(
+        lambda data: (
+            data["services"].update(chronyd="crashed"),
+            data["replies"].update({"rc-service chronyd status": [{"code": 32}] * 2}),
+        )
+    )
+    apply_chrony(code=32)
+    assert [call["args"] for call in calls() if call["program"] == "rc-service"] == [
+        ["chronyd", "status"],
+        ["chronyd", "restart"],
+        ["chronyd", "status"],
+    ]
 
 
 @pytest.mark.lima

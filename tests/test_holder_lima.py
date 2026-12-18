@@ -1,11 +1,13 @@
 import json
 import shlex
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
-from tunnelholder import __version__, paths
+from tunnelholder import __version__, cli, paths
 from tunnelholder.config import load_config
+from tunnelholder.errors import ActionFailed, Problem
 from tunnelholder.holder import interface, lima, provision
 from tunnelholder.ssh.render import render_text
 
@@ -176,6 +178,65 @@ def test_status_cannot_observe_instance(run_th, state, calls, failed_list):
     assert not _ssh_args(calls)
 
 
+@pytest.mark.parametrize(
+    ("reply", "names", "expected"),
+    [
+        ({"code": 1, "stdout": "Running\n"}, "", "unreachable"),
+        ({"code": 1}, "th-vm\n", "unreachable"),
+        ({"code": 1}, "th-vm-other\n", "missing"),
+        ({"code": 1}, None, "unreachable"),
+        ({"code": 2}, "", "unreachable"),
+        (None, "", "unreachable"),
+        ({"stdout": "Starting\n"}, "", "unreachable"),
+    ],
+)
+def test_lima_status_inspection(
+    th_env, configure, state, calls, monkeypatch, capsys, reply, names, expected
+):
+    env, _ = th_env
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    configure.write_text(
+        _CONFIG.partition("[holder.office]")[0] + _TAILNET, encoding="utf-8"
+    )
+    missing = expected == "missing"
+    if not missing:
+        _set_instance(state, "Running")
+    state.update(lambda data: data["replies"].update({"limactl list": reply}))
+    real = lima.run
+
+    def run(argv, **options):
+        if argv[1:] == _LIST and reply is None:
+            raise ActionFailed(Problem("timeout", "Timed out."))
+        if argv[1:] == ["list", "--quiet"]:
+            assert reply == {"code": 1}
+            if names is not None:
+                return CompletedProcess(argv, 0, stdout=names)
+        return real(argv, **options)
+
+    monkeypatch.setattr(lima, "run", run)
+    code = cli.main(["tunnel", "status"])
+    detail = capsys.readouterr()
+    assert code == (0 if missing else 1), detail
+    if missing:
+        assert "tailnet on vm: missing" in detail.out
+    else:
+        assert "limactl list th-vm" in detail.err
+    assert not _ssh_args(calls)
+
+    assert cli.main(["status"]) == 0
+    plain = capsys.readouterr().out
+    assert f"Holder vm: {expected}" in plain
+    assert ("th holder create vm" in plain) is missing
+    assert ("limactl list th-vm" in plain) is not missing
+    assert "th holder start vm" not in plain
+    assert cli.main(["status", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["holders"][0]["state"] == expected
+    assert data["tunnels"][0]["state"] == "unknown"
+    assert all(args[0] in {"-G", "-O"} for args in _ssh_args(calls))
+
+
 def test_unreachable_running_status_is_read_only(configure, run_th, state, calls):
     configure.write_text(_CONFIG + _TAILNET, encoding="utf-8")
     _set_instance(state, "Running")
@@ -263,7 +324,11 @@ def test_create_writes_definition_and_pins_host_key(
         )
     replies = {
         shlex.join(["exec", "/bin/sh", "-c", script]): {"read_stdin": True}
-        for script in (provision._FIREWALL_INSTALL, provision._LIMA_INSTALL)
+        for script in (
+            provision._CHRONY_PROVISION,
+            provision._FIREWALL_INSTALL,
+            provision._LIMA_INSTALL,
+        )
     }
     replies[_HELLO] = _HELLO_REPLY
     state.update(lambda data: data["hosts"].update(vm=replies))
@@ -277,7 +342,12 @@ def test_create_writes_definition_and_pins_host_key(
     sessions = [
         shlex.split(args[-1])[-1] for args in _ssh_args(calls) if args[0] != "-G"
     ]
-    assert sessions[-2:] == [provision._LIMA_INSTALL, "hello"]
+    assert sessions[-4:] == [
+        provision._CHRONY_PROVISION,
+        provision._FIREWALL_INSTALL,
+        provision._LIMA_INSTALL,
+        "hello",
+    ]
     _, _, start, shell = _args(calls, "limactl")
     # Lima's own default wait, not start_timeout, covers a new guest.
     assert start[:-1] == ["--log-level=warn", "start", "--name=th-vm", "--tty=false"]

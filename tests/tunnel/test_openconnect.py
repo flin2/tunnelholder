@@ -1,3 +1,4 @@
+import json
 import os
 import shlex
 import socket
@@ -5,13 +6,17 @@ import stat
 import sys
 import threading
 from contextlib import nullcontext
+from functools import partial
 
 import pytest
+from standins.driver import State
 
 from tunnelholder import paths
 from tunnelholder.config.load import load_config
+from tunnelholder.errors import ActionFailed, Problem
 from tunnelholder.holder import interface, records
-from tunnelholder.tunnel import commands, openconnect
+from tunnelholder.tunnel import commands, openconnect, vpn_dns, vpn_hosts
+from tunnelholder.tunnel.status import VpnObservation
 
 _ADDRESS = "192.0.2.8"
 _HELPERS = {"openconnect-sso", "gp-saml-gui"}
@@ -60,7 +65,13 @@ extra_hosts = ["{_ADDRESS}"]
     )
     holder_env = {**env}
     if holder == "office":
-        holder_env.update(HOME=str(host), XDG_STATE_HOME=str(host / ".local/state"))
+        holder_env.update(
+            HOME=str(host),
+            XDG_CACHE_HOME=str(host / ".cache"),
+            XDG_CONFIG_HOME=str(host / ".config"),
+            XDG_RUNTIME_DIR=str(host / "run"),
+            XDG_STATE_HOME=str(host / ".local/state"),
+        )
     _reply(state, "openconnect-sso", stdout=_ANYCONNECT)
     _reply(state, "gp-saml-gui", stdout=_GLOBALPROTECT)
     return holder, holder_env, host
@@ -300,12 +311,10 @@ def test_custom_interface_collision(setup, run_th, state, calls):
         ("link", "without a matching record"),
         ("route", "already routes through 'tailscale2'"),
         ("route-query", "ip route get 192.0.2.8 exited with code 2"),
-        ("dns", "Cannot resolve 'cluster.example.edu' to IPv4"),
     ],
 )
-def test_refused_before_login(setup, run_th, th_env, state, calls, problem, expected):
+def test_refused_before_login(setup, run_th, state, calls, problem, expected):
     _, _, holder_home = setup
-    env, _ = th_env
     if problem in {"openconnect", "vpn-slice"}:
         (holder_home / "bin" / problem).unlink()
     elif problem == "proc":
@@ -316,11 +325,6 @@ def test_refused_before_login(setup, run_th, th_env, state, calls, problem, expe
         state.update(lambda data: data["routes"].update({_ADDRESS: "dev tailscale2"}))
     elif problem == "route-query":
         _reply(state, "ip route get", code=2, stderr="Operation not permitted\n")
-    else:
-        path = paths.config_path(env)
-        path.write_text(
-            path.read_text().replace(_ADDRESS, "cluster.example.edu"), encoding="utf-8"
-        )
     result = _command(run_th, setup, "up")
     assert result.returncode == 1
     assert expected in result.stderr
@@ -513,14 +517,58 @@ def test_report_routes_every_address(th_env, state, monkeypatch, capsys):
     commands._show(
         "campus",
         "local",
-        commands.VpnObservation(
+        VpnObservation(
             {**running, "interface_present": True, "mode": "system"},
             report,
             [],
             holder_mode="system",
+            context_available=False,
+            network_available=True,
         ),
     )
     assert "campus on local: degraded via camp0" in capsys.readouterr().out
+
+
+def test_report_network_resolves_hosts_concurrently(th_env, state, monkeypatch):
+    env, _ = th_env
+    missing, cluster = "missing.example.edu", "cluster.example.edu"
+    addresses = ("127.0.0.2", "127.0.0.1")
+    lookups = []
+    connections = []
+    barrier = threading.Barrier(2, timeout=5)
+
+    def resolve(host, port, family, kind, *, flags):
+        lookups.append(host)
+        barrier.wait()  # Serial lookups would break the barrier.
+        if host == missing:
+            raise socket.gaierror(socket.EAI_NONAME)
+        return [
+            (family, kind, socket.IPPROTO_TCP, "", (address, 0))
+            for address in (*addresses, addresses[0])
+        ]
+
+    def connect(address, *, timeout):
+        connections.append(address)
+        return nullcontext()
+
+    monkeypatch.setattr(openconnect.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(openconnect.socket, "create_connection", connect)
+    routes = {address: "dev camp0" for address in addresses}
+    state.update(lambda data: data["routes"].update(routes))
+    report = openconnect.report_network(
+        [missing, cluster, cluster], [[cluster, 1234], [missing, 4321]], env
+    )
+
+    assert sorted(lookups) == sorted([missing, cluster])
+    assert list(report["routes"]["hosts"].items()) == [
+        (missing, {"address": None, "dev": None}),
+        (cluster, {"address": addresses[0], "dev": "camp0"}),
+    ]
+    assert connections == [(address, 1234) for address in addresses]
+    assert report["probes"] == [
+        {"host": cluster, "port": 1234, "ok": True},
+        {"host": missing, "port": 4321, "ok": False},
+    ]
 
 
 def test_probes_run_concurrently(th_env, monkeypatch):
@@ -654,9 +702,11 @@ def test_status_and_report_are_read_only(setup, run_th, th_env, state, calls):
         for c in calls()[before:]
         if c["program"] == "ssh" and c["args"][-1].endswith("agent report")
     ]
-    assert len(report_sessions) == 1
-    assert "ControlMaster=no" in report_sessions[0]["args"]
-    assert "-T" in report_sessions[0]["args"]
+    assert len(report_sessions) == (1 if holder == "local" else 2)
+    for session in report_sessions:
+        assert {"ControlMaster=no", "-T", "BatchMode=yes", "ConnectTimeout=10"} <= set(
+            session["args"]
+        )
 
     config = load_config(paths.config_path(env), env=env)
     code, report = interface.run_session(
@@ -664,7 +714,7 @@ def test_status_and_report_are_read_only(setup, run_th, th_env, state, calls):
         holder,
         "report",
         payload={
-            "interface": 2,
+            "interface": 3,
             "sections": ["routes"],
             "context": None,
             "hosts": [_ADDRESS],
@@ -683,3 +733,662 @@ def test_status_and_report_are_read_only(setup, run_th, th_env, state, calls):
     }
     assert not any(c["program"] == "sudo" for c in calls()[before:])
     assert not list((home / "run/tunnelholder/requests").glob("*.json"))
+
+
+_PRIVATE = "cluster.example.edu"
+_PUBLIC = "visible.example.edu"
+_PUBLIC_IP = "198.51.100.15"
+_DNS_IP = "10.77.0.53"
+_PRIVATE_IPS = ("10.77.0.10", "10.77.0.11")
+_HOSTS = b"# Local settings\n127.0.0.1 localhost\n"
+
+
+def _dns_fixture(setup, th_env, state, *, hosts=(_PRIVATE, _ADDRESS)):
+    holder, _, home = setup
+    env, _ = th_env
+    config = paths.config_path(env)
+    config.write_text(
+        config.read_text().replace(json.dumps([_ADDRESS]), json.dumps(hosts)),
+        encoding="utf-8",
+    )
+    hosts_file = home / "etc/hosts"
+    hosts_file.parent.mkdir(exist_ok=True)
+    hosts_file.write_bytes(_HOSTS)
+    state.update(lambda data: data["routes"].update(default="dev eth0"))
+    _reply(state, "openconnect", vpn_dns=_DNS_IP)
+    body = interface.request_payload(
+        load_config(config, env=env), "campus", holder, replace=False
+    )
+    return body, hosts_file
+
+
+def _fixture_resolver(monkeypatch, hosts_file, *, read_file=True):
+    numeric = socket.getaddrinfo
+    calls = []
+
+    def address_info(host, port, family, kind, *, flags):
+        assert flags == socket.AI_NUMERICHOST
+        calls.append(host)
+        if host == _PUBLIC:
+            found = [_PUBLIC_IP]
+        elif read_file and not host[0].isdigit():
+            key = host.lower()
+            found = []
+            for line in hosts_file.read_text().splitlines():
+                words = line.split("#", 1)[0].split()
+                if key in [word.lower() for word in words[1:]]:
+                    found.append(words[0])
+        else:
+            return numeric(host, port, family, kind, flags=flags)
+        return [(family, kind, 6, "", (address, 0)) for address in found]
+
+    monkeypatch.setattr(socket, "getaddrinfo", address_info)
+    return calls
+
+
+def _start_dns(body, env):
+    text = _GLOBALPROTECT if body["tunnel"]["kind"] == "globalprotect" else _ANYCONNECT
+    openconnect.start(body, openconnect.login.parse(text, body["tunnel"]), env)
+
+
+def _route_adds(calls):
+    return [
+        c["args"]
+        for c in calls()
+        if c["program"] == "sudo" and c["args"][:4] == ["-n", "ip", "route", "add"]
+    ]
+
+
+def _rp_filter(env, system, device):
+    for name, value in (("all", system), ("camp0", device)):
+        if value is not None:
+            directory = paths.proc_root(env) / "sys/net/ipv4/conf" / name
+            directory.mkdir(parents=True)
+            (directory / "rp_filter").write_text(f"{value}\n")
+
+
+@pytest.mark.parametrize(
+    ("system", "device", "expected"),
+    [
+        (1, 0, True),
+        (0, 1, True),
+        (1, 2, False),
+        (2, 1, False),
+        (0, 0, False),
+        (None, 1, False),
+        (1, "invalid", False),
+    ],
+)
+def test_strict_reverse_path_filter(th_env, system, device, expected):
+    env, _ = th_env
+    _rp_filter(env, system, device)
+    assert openconnect._strict_rp_filter("camp0", env) is expected
+
+
+@pytest.fixture
+def dns_route(th_env, state):
+    env, _ = th_env
+    gateway = "198.51.100.22"
+    token = "a" * 32
+
+    def setup(data):
+        data["interfaces"]["camp0"] = "UP"
+        data["aliases"]["camp0"] = f"tunnelholder-{token}:{gateway}"
+        data["routes"]["default"] = "dev eth0"
+
+    state.update(setup)
+    return partial(openconnect._dns_route, "camp0", gateway, token, set(), env)
+
+
+@pytest.mark.parametrize(("device", "kind"), [("wg0", "wireguard"), ("corp0", "tun")])
+def test_dns_preserves_other_tunnel_subnet(dns_route, state, calls, device, kind):
+    def setup(data):
+        data["link_kinds"] = {device: kind}
+        data["subnets"] = {"10.77.0.0/24": f"dev {device}"}
+
+    state.update(setup)
+    with (
+        pytest.raises(ActionFailed, match="already routes through"),
+        dns_route(_DNS_IP),
+    ):
+        pytest.fail("queried despite conflicting tunnel subnet")
+    assert not any(c["program"] == "sudo" for c in calls())
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_dns_route_checks_launch_identity(dns_route, state, calls, when):
+    def replace(data):
+        data["aliases"]["camp0"] = "tunnelholder-" + "b" * 32 + ":198.51.100.22"
+        if when == "during":
+            # The kernel dropped the old route. A new owner uses the same name and IP.
+            data["routes"][_DNS_IP] = "dev camp0"
+
+    if when == "before":
+        state.update(replace)
+    with pytest.raises(ActionFailed, match="ownership"), dns_route(_DNS_IP):
+        state.update(replace)
+    assert len(_route_adds(calls)) == int(when == "during")
+    assert not any(c["args"][:4] == ["-n", "ip", "route", "del"] for c in calls())
+    assert (_DNS_IP in state.load()["routes"]) == (when == "during")
+
+
+def test_dns_skips_a_conflicting_server(dns_route, state, calls, monkeypatch):
+    secondary = "10.77.0.54"
+    state.update(lambda data: data["routes"].update({_DNS_IP: "dev eth0"}))
+    seen = []
+
+    def lookup(name, server, binding, deadline):
+        seen.append(server)
+        assert state.load()["routes"][_DNS_IP] == "dev eth0"
+        assert state.load()["routes"][secondary] == "dev camp0"
+        return _PRIVATE_IPS
+
+    monkeypatch.setattr(socket, "SO_BINDTODEVICE", 25, raising=False)
+    monkeypatch.setattr(vpn_dns, "_lookup", lookup)
+    result = vpn_dns.resolve(
+        (_PRIVATE,), (_DNS_IP, secondary), "camp0", route=dns_route
+    )
+    assert result == {_PRIVATE: _PRIVATE_IPS}
+    assert seen == [secondary]
+    assert [args[4] for args in _route_adds(calls)] == [f"{secondary}/32"]
+    assert state.load()["routes"] == {"default": "dev eth0", _DNS_IP: "dev eth0"}
+
+
+@pytest.mark.parametrize(
+    ("server", "route", "failure"),
+    [
+        (_DNS_IP, "dev camp0", None),
+        (_DNS_IP, "dev eth0", "route-conflict"),
+        (_DNS_IP, "local dev lo", "route-conflict"),
+        (_DNS_IP, "dev tun1", "route-conflict"),
+        ("198.51.100.22", "dev eth0", "route-loop"),
+    ],
+)
+def test_dns_preserves_existing_route(dns_route, state, calls, server, route, failure):
+    state.update(lambda data: data["routes"].update({server: route}))
+    check = pytest.raises(ActionFailed) if failure else nullcontext()
+    with (
+        check as error,
+        dns_route(server),
+    ):
+        assert failure is None
+    if failure:
+        assert error.value.problems[0].code == failure
+    assert not any(c["program"] == "sudo" for c in calls())
+    assert state.load()["routes"][server] == route
+
+
+@pytest.mark.parametrize(
+    "outcome", ["answer", "timeout", "delete-error", "delete-skipped", "add-error"]
+)
+def test_system_dns_temporary_route(th_env, setup, state, calls, monkeypatch, outcome):
+    _, env, _ = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state, hosts=(_PRIVATE,))
+    _fixture_resolver(monkeypatch, hosts_file)
+    _rp_filter(env, 1, 1)
+    secondary = "10.77.0.54"
+    _reply(state, "openconnect", vpn_dns=f"{_DNS_IP} {secondary}")
+    if outcome == "delete-error":
+        _reply(state, "ip route del", code=2)
+    if outcome == "delete-skipped":
+        _reply(state, "ip route del", skip=True)
+    if outcome == "add-error":
+        _reply(state, "ip route add", code=2)
+    seen = []
+
+    def lookup(name, server, binding, deadline):
+        seen.append(server)
+        assert binding == b"camp0\0"
+        assert hosts_file.read_bytes() == _HOSTS
+        assert state.load()["routes"] == {"default": "dev eth0", server: "dev camp0"}
+        if server == _DNS_IP or outcome == "timeout":
+            raise TimeoutError
+        return (secondary,)
+
+    def answer(hosts, servers, device, holder_env, route):
+        return vpn_dns.resolve(hosts, servers, device, route=route)
+
+    monkeypatch.setattr(socket, "SO_BINDTODEVICE", 25, raising=False)
+    monkeypatch.setattr(vpn_dns, "_lookup", lookup)
+    monkeypatch.setattr(openconnect, "_vpn_answers", answer)
+    if outcome == "answer":
+        _start_dns(body, env)
+        assert seen == [_DNS_IP, secondary]
+        # The second server becomes a verified destination only after DNS cleanup.
+        assert [args[4] for args in _route_adds(calls)] == [
+            f"{ip}/32" for ip in (_DNS_IP, secondary, secondary)
+        ]
+        assert state.load()["routes"] == {"default": "dev eth0", secondary: "dev camp0"}
+        assert secondary.encode() in hosts_file.read_bytes()
+    else:
+        with pytest.raises(ActionFailed) as failure:
+            _start_dns(body, env)
+        if outcome == "timeout":
+            assert seen == [_DNS_IP, secondary]
+            assert failure.value.problems[0].code == "host-unresolved"
+        else:
+            assert seen == ([] if outcome == "add-error" else [_DNS_IP])
+            assert failure.value.problems[0].code == "route-failed"
+        assert hosts_file.read_bytes() == _HOSTS
+        assert records.read("campus", env) is None
+        assert state.load()["routes"] == {"default": "dev eth0"}
+    assert [
+        c["args"][4:]
+        for c in calls()
+        if c["program"] == "sudo" and c["args"][:4] == ["-n", "ip", "route", "del"]
+    ] == [[f"{ip}/32", "dev", "camp0"] for ip in seen]
+
+
+@pytest.mark.parametrize("kind", ["anyconnect", "globalprotect"])
+def test_system_dns_routes_then_publishes(
+    setup, th_env, state, calls, run_th, monkeypatch, capsys, kind
+):
+    _, env, _ = setup
+    alias = "Cluster.Example.edu."
+    body, hosts_file = _dns_fixture(
+        setup,
+        th_env,
+        state,
+        hosts=(alias, _PRIVATE, _PRIVATE.upper(), _PUBLIC, _ADDRESS),
+    )
+    body["tunnel"].update(kind=kind, probes=[[_PRIVATE, 22]])
+    _reply(state, "openconnect", vpn_dns=_DNS_IP, setup_after=6)
+    observed = _fixture_resolver(monkeypatch, hosts_file)
+
+    def answer(hosts, servers, device, holder_env, route):
+        assert hosts == (alias,) and servers == (_DNS_IP,) and device == "camp0"
+        assert holder_env is env
+        assert route is nullcontext
+        assert hosts_file.read_bytes() == _HOSTS
+        record = records.read("campus", env)
+        assert records.match(record, env).state == "running"
+        return {alias: (*_PRIVATE_IPS, _ADDRESS)}
+
+    monkeypatch.setattr(openconnect, "_vpn_answers", answer)
+    assert openconnect.preflight(body, env) == (False, [])
+    observed.clear()
+    _start_dns(body, env)
+    assert "degraded" in capsys.readouterr().err
+    # Preflight under lock, then publication check for every configured name.
+    for host in (alias, _PRIVATE, _PRIVATE.upper(), _PUBLIC):
+        assert observed.count(host) == 2
+    for host in (alias, _PRIVATE):
+        assert hosts_file.read_text().count(f"\t{host}\t") == len(_PRIVATE_IPS) + 1
+    routes = state.load()["routes"]
+    assert routes == {
+        "default": "dev eth0",
+        **dict.fromkeys((*_PRIVATE_IPS, _ADDRESS, _PUBLIC_IP), "dev camp0"),
+    }
+    assert sorted(args[4] for args in _route_adds(calls)) == sorted(
+        f"{address}/32" for address in routes if address != "default"
+    )
+    entries = vpn_hosts.entries(hosts_file)
+    (entry,) = entries.values()
+    assert list(entries) == [_PRIVATE]
+    record = records.read("campus", env)
+    assert record["addresses"] is None
+    assert entry[1] == vpn_hosts.owner(
+        os.getuid(), "camp0", record["pid"], record["pid_start"]
+    )
+    report = openconnect.report_routes([_PRIVATE, _PUBLIC, _ADDRESS], env)
+    assert report["hosts"][_PRIVATE] == {"address": _PRIVATE_IPS[0], "dev": "camp0"}
+    (slicer,) = [c for c in calls() if c["program"] == "vpn-slice"]
+    assert slicer["args"] == [
+        "-v",
+        "--no-fork",
+        "--no-ns-hosts",
+        "--no-host-names",
+        "--name",
+        f"tunnelholder-{entry[0]}",
+    ]
+    assert slicer["home"] == str(hosts_file.parent.parent)
+    if setup[0] == "office":
+        assert not (th_env[1] / "etc/hosts").exists()
+    _successful(_command(run_th, setup, "down"))
+    assert hosts_file.read_bytes() == _HOSTS
+    assert state.load()["routes"] == {"default": "dev eth0"}
+    assert records.read("campus", env) is None
+
+
+def test_system_dns_only_publishes_the_missing_spelling(
+    setup, th_env, state, run_th, monkeypatch
+):
+    _, env, _ = setup
+    missing = _PUBLIC + "."
+    body, hosts_file = _dns_fixture(setup, th_env, state, hosts=(_PUBLIC, missing))
+    _fixture_resolver(monkeypatch, hosts_file)
+
+    def answer(hosts, servers, device, holder_env, route):
+        assert hosts == (missing,)
+        return {missing: _PRIVATE_IPS}
+
+    monkeypatch.setattr(openconnect, "_vpn_answers", answer)
+    _start_dns(body, env)
+    assert f"\t{_PUBLIC}\t" not in hosts_file.read_text()
+    assert hosts_file.read_text().count(f"\t{missing}\t") == len(_PRIVATE_IPS)
+    _successful(_command(run_th, setup, "down"))
+    assert hosts_file.read_bytes() == _HOSTS
+
+
+@pytest.mark.parametrize("after_preflight", [False, True])
+def test_system_dns_unsafe_hosts_preserves_running_tunnel(
+    setup, th_env, state, calls, run_th, after_preflight
+):
+    _, env, _ = setup
+    _successful(_command(run_th, setup, "up"))
+    prior = records.read("campus", env)
+    before = len(calls())
+    body, hosts_file = _dns_fixture(setup, th_env, state, hosts=(_PRIVATE,))
+    body["replace"] = True
+    if after_preflight:
+        assert openconnect.preflight(body, env) == (True, [])
+    hosts_file.write_bytes(_HOSTS + b"# edit\r\n")
+    if after_preflight:
+        with pytest.raises(ActionFailed, match="UTF-8.*LF"):
+            _start_dns(body, env)
+    else:
+        result = _command(run_th, setup, "up", "campus", "--replace")
+        assert result.returncode == 1 and "UTF-8" in result.stderr
+    assert not any(c["program"] in _HELPERS for c in calls()[before:])
+    assert not _kills(calls)
+    assert records.read("campus", env) == prior
+    assert records.match(prior, env).state == "running"
+
+
+def test_system_dns_refuses_no_servers_after_login(setup, th_env, state, calls, run_th):
+    _, env, _ = setup
+    _, hosts_file = _dns_fixture(setup, th_env, state)
+    _reply(state, "openconnect", setup_after=5)
+    result = _command(run_th, setup, "up")
+    assert result.returncode == 1
+    assert "The VPN advertised no IPv4 DNS servers" in result.stderr
+    assert any(c["program"] in _HELPERS for c in calls())
+    assert not _route_adds(calls)
+    assert hosts_file.read_bytes() == _HOSTS
+    assert records.read("campus", env) is None
+    assert not state.load()["interfaces"]
+
+
+@pytest.mark.parametrize(
+    ("address", "route", "problem"),
+    [
+        ("198.51.100.22", None, "route-loop"),
+        ("10.77.0.25", "local dev lo", "route-conflict"),
+        ("10.77.0.255", "broadcast dev eth0", "route-conflict"),
+        ("10.77.0.25", "dev eth0", "route-conflict"),
+        ("10.77.0.25", "dev tun1", "route-conflict"),
+    ],
+)
+def test_system_dns_checks_all_targets_before_adding_routes(
+    setup, th_env, state, calls, monkeypatch, address, route, problem
+):
+    _, env, _ = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state)
+    if route is not None:
+        state.update(lambda data: data["routes"].update({address: route}))
+    monkeypatch.setattr(
+        openconnect, "_vpn_answers", lambda *_: {_PRIVATE: (_PRIVATE_IPS[0], address)}
+    )
+    with pytest.raises(ActionFailed) as failure:
+        _start_dns(body, env)
+    assert [p.code for p in failure.value.problems] == [problem]
+    assert not _route_adds(calls)
+    routes = state.load()["routes"]
+    assert routes.get(address) == route
+    assert hosts_file.read_bytes() == _HOSTS
+    assert records.read("campus", env) is None
+
+
+def test_ordinary_conflict_is_refused_even_with_deferred_name(
+    setup, th_env, state, calls, run_th
+):
+    _dns_fixture(setup, th_env, state)
+    state.update(lambda data: data["routes"].update({_ADDRESS: "dev tun5"}))
+    result = _command(run_th, setup, "up")
+    assert result.returncode == 1
+    assert "already routes through 'tun5'" in result.stderr
+    assert not any(c["program"] in _HELPERS or c["program"] == "sudo" for c in calls())
+
+
+@pytest.mark.parametrize(
+    "failure", ["add", "uninstalled", "default", "resolver", "hosts-conflict"]
+)
+def test_system_dns_failure_removes_routes_and_entries(
+    setup, th_env, state, calls, monkeypatch, failure
+):
+    _, env, _ = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state)
+    original = _HOSTS
+    code = "host-unresolved"
+    if failure == "add":
+        _reply(state, "ip route add", code=2, stderr="Operation not permitted")
+        code = "route-failed"
+    elif failure == "uninstalled":
+        _reply(state, "ip route add", skip=True)
+        code = "route-failed"
+    elif failure == "default":
+        _reply(state, "openconnect", vpn_dns=_DNS_IP, default_route=True)
+        code = "default-route"
+    elif failure == "resolver":
+        _reply(state, "openconnect", vpn_dns=_DNS_IP, skip_disconnect=True)
+    else:
+        original += f"192.0.2.50 admin.example.edu {_PRIVATE}\n".encode()
+        hosts_file.write_bytes(original)
+        code = "hosts-file"
+    _fixture_resolver(monkeypatch, hosts_file, read_file=False)
+    monkeypatch.setattr(
+        openconnect, "_vpn_answers", lambda *_: {_PRIVATE: _PRIVATE_IPS}
+    )
+    with pytest.raises(ActionFailed) as error:
+        _start_dns(body, env)
+    assert [p.code for p in error.value.problems] == [code]
+    assert hosts_file.read_bytes() == original
+    assert state.load()["routes"] == {"default": "dev eth0"}
+    assert not state.load()["processes"]
+    assert records.read("campus", env) is None
+    if failure == "resolver":
+        assert any(c["program"] == "sudo" and "remove" in c["args"] for c in calls())
+
+
+def test_failed_mapping_rollback_can_be_recovered_by_down(
+    setup, th_env, state, run_th, monkeypatch
+):
+    _, env, _ = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state)
+    _reply(state, "openconnect", vpn_dns=_DNS_IP, skip_disconnect=True)
+    monkeypatch.setattr(
+        openconnect, "_vpn_answers", lambda *_: {_PRIVATE: _PRIVATE_IPS}
+    )
+    change = openconnect._hosts_change
+
+    def deny_remove(env, action, *identities, **kwargs):
+        if action == "remove":
+            raise ActionFailed(Problem("hosts-file", "Fixture denied hosts cleanup."))
+        change(env, action, *identities, **kwargs)
+
+    monkeypatch.setattr(openconnect, "_hosts_change", deny_remove)
+    with pytest.raises(ActionFailed) as error:
+        _start_dns(body, env)
+    assert [p.code for p in error.value.problems] == ["host-unresolved", "hosts-file"]
+    record = records.read("campus", env)
+    assert records.match(record, env).state == "gone"
+    assert _PRIVATE in vpn_hosts.entries(hosts_file)
+    assert state.load()["routes"] == {"default": "dev eth0"}
+    _successful(_command(run_th, setup, "down"))
+    assert hosts_file.read_bytes() == _HOSTS
+    assert records.read("campus", env) is None
+
+
+@pytest.mark.parametrize("old_state", ["running", "stale"])
+def test_system_dns_rechecks_after_old_mapping_cleanup(
+    setup, th_env, state, calls, run_th, monkeypatch, old_state
+):
+    _, env, home = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state)
+    _reply(state, "openconnect", vpn_dns=_DNS_IP, skip_disconnect=True)
+    _fixture_resolver(monkeypatch, hosts_file)
+    responses = iter([_PRIVATE_IPS, ("10.77.1.3",)])
+
+    def answer(hosts, servers, device, holder_env, route):
+        assert hosts_file.read_bytes() == _HOSTS
+        return {_PRIVATE: next(responses)}
+
+    monkeypatch.setattr(openconnect, "_vpn_answers", answer)
+    _start_dns(body, env)
+    before = hosts_file.read_bytes()
+    prior = records.read("campus", env)
+    if old_state == "stale":
+        State(state.root, home).signal([str(prior["pid"])], "KILL")
+        assert records.match(prior, env).state == "gone"
+
+    # A different tunnel cannot treat the old rows as a holder DNS answer.
+    before_calls = len(calls())
+    result = _command(run_th, setup, "up", "lab")
+    assert result.returncode == 1
+    assert "A temporary VPN hosts entry already claims" in result.stderr
+    assert not any(c["program"] in _HELPERS for c in calls()[before_calls:])
+
+    body["replace"] = old_state == "running"
+    _reply(state, "openconnect-sso", code=1)
+    options = ("--replace",) if body["replace"] else ()
+    assert _command(run_th, setup, "up", "campus", *options).returncode == 1
+    assert hosts_file.read_bytes() == before
+    assert records.read("campus", env) == prior
+    assert not _kills(calls)
+    _start_dns(body, env)
+    assert b"10.77.1.3" in hosts_file.read_bytes()
+    assert _PRIVATE_IPS[0].encode() not in hosts_file.read_bytes()
+    assert records.read("campus", env)["pid"] != prior["pid"]
+    assert state.load()["routes"] == {
+        "default": "dev eth0",
+        _ADDRESS: "dev camp0",
+        "10.77.1.3": "dev camp0",
+    }
+
+
+@pytest.mark.parametrize(
+    "kind,mode", [("anyconnect", "namespace"), ("openvpn", "system")]
+)
+def test_stale_dns_owner_survives_a_change_of_mode_or_kind(
+    setup, th_env, state, calls, monkeypatch, kind, mode
+):
+    _, env, home = setup
+    body, hosts_file = _dns_fixture(setup, th_env, state)
+    _reply(state, "openconnect", vpn_dns=_DNS_IP, skip_disconnect=True)
+    _fixture_resolver(monkeypatch, hosts_file)
+    monkeypatch.setattr(
+        openconnect, "_vpn_answers", lambda *_: {_PRIVATE: _PRIVATE_IPS}
+    )
+    _start_dns(body, env)
+    prior = records.read("campus", env)
+    State(state.root, home).signal([str(prior["pid"])], "KILL")
+    assert records.match(prior, env).state == "gone"
+    body["mode"] = mode
+    if kind == "openvpn":
+        body["tunnel"].update(kind=kind, remotes=[["203.0.113.50", 1194, "udp"]])
+    before = len(calls())
+    running, problems = interface.preflight(body, env)
+    assert not running and [p.code for p in problems] == ["hosts-conflict"]
+    assert "th tunnel down campus" in problems[0].fix
+    assert not any(c["program"] == "sudo" for c in calls()[before:])
+    assert records.read("campus", env) == prior
+    openconnect.stop("campus", env)
+    assert hosts_file.read_bytes() == _HOSTS
+
+
+def test_ordinary_dns_on_a_symlinked_system_hosts_file(th_env, monkeypatch):
+    _, home = th_env
+    target = home / "hosts.target"
+    target.write_bytes(_HOSTS)
+    link = home / "hosts.link"
+    link.symlink_to(target)
+    monkeypatch.setattr(openconnect.vpn_hook, "hosts_path", lambda _: link)
+    monkeypatch.setattr(openconnect, "_addresses", lambda *_: (_PUBLIC_IP,))
+    assert openconnect._managed_targets([_PUBLIC], None, {}) == {_PUBLIC: (_PUBLIC_IP,)}
+    record = {
+        "record": 3,
+        "mode": "system",
+        "interface": "camp0",
+        "pid": 123,
+        "pid_start": "456",
+        "definition": {"kind": "anyconnect", "hosts": [_PUBLIC]},
+    }
+    assert not openconnect._remove_mappings(record, {})
+    with pytest.raises(ActionFailed, match="Cannot read"):
+        openconnect.vpn_hook._check_hosts_format(link)
+    assert link.is_symlink() and target.read_bytes() == _HOSTS
+
+
+def test_search_answer_alongside_other_tunnels_dotted_entry(
+    setup, th_env, state, run_th, monkeypatch
+):
+    _, env, _ = setup
+    body, path = _dns_fixture(setup, th_env, state, hosts=(_PUBLIC, _PRIVATE))
+    owner = vpn_hosts.owner(1001, "th-other", 42, "510")
+    vpn_hosts._publish(path, "a" * 32, owner, {_PUBLIC + ".": ["10.22.41.43"]})
+    before = path.read_bytes()
+    _fixture_resolver(monkeypatch, path)
+
+    def answer(hosts, servers, device, holder_env, route):
+        assert hosts == (_PRIVATE,)
+        return {_PRIVATE: _PRIVATE_IPS}
+
+    monkeypatch.setattr(openconnect, "_vpn_answers", answer)
+    assert openconnect._managed_targets([_PUBLIC], None, env) == {
+        _PUBLIC: (_PUBLIC_IP,)
+    }
+    _start_dns(body, env)
+    _successful(_command(run_th, setup, "down"))
+    assert path.read_bytes() == before
+    monkeypatch.setattr(
+        openconnect, "_addresses", lambda *_: (_PUBLIC_IP, "10.22.41.43")
+    )
+    with pytest.raises(ActionFailed, match="already claims"):
+        openconnect._managed_targets([_PUBLIC], None, env)
+
+
+def test_preflight_resolves_unclaimed_names_concurrently(th_env, monkeypatch):
+    env, _ = th_env
+    barrier = threading.Barrier(2, timeout=2)
+
+    def missing(host, env):
+        barrier.wait()
+        return ()
+
+    monkeypatch.setattr(openconnect, "_addresses", missing)
+    assert openconnect._managed_targets([_PRIVATE, _PUBLIC], None, env) == {
+        _PRIVATE: (),
+        _PUBLIC: (),
+    }
+
+
+def test_transient_publication_cannot_supply_an_ordinary_answer(th_env, monkeypatch):
+    env, home = th_env
+    path = home / "etc/hosts"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(_HOSTS)
+    os.utime(path, (1, 1))
+    token = "a" * 32
+    owner = vpn_hosts.owner(1001, "th-other", 42, "510")
+    _fixture_resolver(monkeypatch, path)
+    resolve = openconnect._addresses
+
+    def transient(host, env):
+        vpn_hosts._publish(path, token, owner, {host: list(_PRIVATE_IPS)})
+        found = resolve(host, env)
+        assert found == _PRIVATE_IPS
+        vpn_hosts._remove(path, token, by_token=True)
+        return found
+
+    monkeypatch.setattr(openconnect, "_addresses", transient)
+    with pytest.raises(ActionFailed, match="hosts file changed"):
+        openconnect._managed_targets([_PRIVATE], None, env)
+    assert path.read_bytes() == _HOSTS
+
+
+def test_namespace_dns_refusal_is_unchanged(setup, th_env, state):
+    _, env, _ = setup
+    body, _ = _dns_fixture(setup, th_env, state)
+    body["mode"] = "namespace"
+    running, problems = openconnect.preflight(body, env)
+    assert not running and [p.code for p in problems] == ["host-unresolved"]
