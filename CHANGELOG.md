@@ -1,3 +1,7 @@
+## 0.4.1 — 2026-12-19
+
+- Documentation only. The README now shows the [TunnelHolder GUI](https://github.com/flin2/tunnelholder-gui) and explains how to install and update both the CLI and the optional GUI. It also links to a [LaunchViaTunnel guide](https://github.com/flin2/launch-via-tunnel/blob/main/docs/tunnelholder.md) for using TunnelHolder SSH aliases with selected macOS apps.
+
 ## 0.4.0 — 2026-12-18
 
 - Release 0.4.0 uses holder interface version 3. When upgrading from 0.2.x, upgrade every client before running `th holder update NAME` for each configured holder. [Upgrade from 0.2.x to 0.4.0](docs/holders.md#upgrade-from-02x-to-040)
