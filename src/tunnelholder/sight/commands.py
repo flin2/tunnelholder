@@ -17,7 +17,11 @@ def _tunnel_action(config: Config, tunnel: dict, tailnet: dict | None) -> str | 
     from ..holder.interface import build_definition
 
     name, holder, state = tunnel["name"], tunnel["holder"], tunnel["state"]
-    if state == "degraded":
+    silent = any(
+        row["result"] == "no response" and not row["optional"]
+        for row in tunnel["destinations"]
+    )
+    if state == "degraded" or (tunnel["traffic"] == "unconfirmed" and silent):
         return f"th tunnel status {name} --on {holder}"
     if state != "down":
         return None
@@ -102,7 +106,15 @@ def status(ctx: Context) -> dict:
                 and ctx.config.holders[holder].vpn_mode == "namespace"
             ):
                 detail += " (namespace)"
+            if tunnel["traffic"] == "unconfirmed":
+                detail += ", traffic not confirmed"
             output.out(f"Tunnel {name} on {holder}: {tunnel['state']}{detail}")
+            for row in tunnel["destinations"]:
+                if row["result"] not in {None, "ok"}:
+                    output.out(
+                        f"  Destination {row['name']} ({row['host']}:{row['port']}): "
+                        f"{row['result']}"
+                    )
         for route in data["routes"]:
             output.out(f"Route {route['alias']}: {route['connection']}")
         for key in data["keys"]:

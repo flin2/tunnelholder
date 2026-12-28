@@ -10,6 +10,7 @@ from ..errors import ActionFailed, ConfigError, Problem
 from ..holder import interface, lima
 from ..ssh.render import render
 from . import answer, handoff, tailscale
+from .probes import result_of
 from .status import (
     REPORT_TIMEOUT,
     ReportFailure,
@@ -150,6 +151,8 @@ def _show(name: str, holder: str, observation: VpnObservation) -> None:
             else ""
         )
         health += f" via {device}{suffix}"
+        if observation.traffic() == "unconfirmed":
+            health += ", traffic not confirmed"
     output.out(f"{name} on {holder}: {health}")
     for host, route in observation.routes["hosts"].items():
         label = (
@@ -159,9 +162,15 @@ def _show(name: str, holder: str, observation: VpnObservation) -> None:
         )
         device = route["dev"]
         output.out(f"  {label}: {device if device else 'no route'}")
-    for probe in observation.probes:
-        result = "ok" if probe["ok"] else "no response"
-        output.out(f"  TCP {probe['host']}:{probe['port']}: {result}")
+    _show_probes(observation.probes)
+    if observation.dns is not None:
+        result = "ok" if observation.dns == "answered" else "no response"
+        output.out(f"  VPN DNS: {result}")
+
+
+def _show_probes(probes: Sequence[dict]) -> None:
+    for probe in probes:
+        output.out(f"  TCP {probe['host']}:{probe['port']}: {result_of(probe)}")
 
 
 def _show_tailnet(name: str, holder: str, observation: TailnetObservation) -> bool:
@@ -172,12 +181,12 @@ def _show_tailnet(name: str, holder: str, observation: TailnetObservation) -> bo
     parts = [backend["backend_state"], backend["device"]]
     if observation.health() == "degraded":
         parts.append("degraded")
+    if observation.traffic() == "unconfirmed":
+        parts.append("traffic not confirmed")
     output.out(f"{name} on {holder}: {', '.join(part for part in parts if part)}")
     for host, path in backend["paths"].items():
         output.out(f"  {host}: {path}")
-    for probe in observation.probes:
-        result = "ok" if probe["ok"] else "no response"
-        output.out(f"  TCP {probe['host']}:{probe['port']}: {result}")
+    _show_probes(observation.probes)
     return True
 
 

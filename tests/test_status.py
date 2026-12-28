@@ -23,6 +23,8 @@ _FIELDS = {
         "since",
         "path",
         "region",
+        "traffic",
+        "destinations",
     },
     "routes": {"alias", "destination", "via", "master", "connection", "pid", "age"},
     "keys": {"name", "fingerprint", "agent", "authorized"},
@@ -103,6 +105,7 @@ def test_status_reports_observations_without_starting_anything(
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
         server.listen()
+        server_port = server.getsockname()[1]
         _write_config(
             env,
             f"""
@@ -189,7 +192,20 @@ routes = ["vm"]
         "since": record["started"],
         "path": None,
         "region": None,
+        "traffic": "confirmed",
+        "destinations": [
+            {
+                "name": "cluster",
+                "host": "127.0.0.1",
+                "port": server_port,
+                "optional": False,
+                "result": "ok",
+            }
+        ],
     }
+    # A tunnel that was not probed lists its destinations without a result.
+    assert tunnels["lab", "vm"]["traffic"] is None
+    assert [row["result"] for row in tunnels["lab", "vm"]["destinations"]] == [None]
     assert datetime.fromisoformat(campus["since"]).utcoffset() == timedelta(0)
     for name in ("lab", "office", "missing"):
         assert tunnels["campus", name]["state"] == "unknown"

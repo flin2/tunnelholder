@@ -1153,12 +1153,15 @@ def _netns(state, args):
     if not rest:
         return 2
     device, *options = rest
-    fields, unknown = getopt.getopt(options, "", ["address=", "probe="])
+    fields, unknown = getopt.getopt(options, "", ["address=", "probe=", "dns"])
     if unknown:
         return 2
-    routes, probes = {}, []
+    routes, probes, dns = {}, [], {}
     for flag, value in fields:
-        if flag == "--address":
+        if flag == "--dns":
+            # The real helper asks, so a test sets the outcome it wants to see.
+            dns = {"dns": namespace["dns"]} if namespace.get("dns") else {}
+        elif flag == "--address":
             routes[value] = namespace["routes"].get(value, {"dev": None, "host": False})
         else:
             address, _, port = value.partition(":")
@@ -1173,6 +1176,7 @@ def _netns(state, args):
                 "routes": routes,
                 "default": namespace["default"],
                 "probes": probes,
+                **dns,
             }
         )
     )

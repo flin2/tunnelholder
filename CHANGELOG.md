@@ -1,3 +1,14 @@
+## 0.4.2 — 2026-12-27
+
+- Run AnyConnect, GlobalProtect and OpenVPN without root on a [managed Lima holder](docs/holders.md#namespace-mode-on-lima). One holder can now manage the guest and report each VPN once, even when Tailscale runs alongside the VPNs.
+- [Update the CLI and the optional GUI](README.md#update-tunnelholder) before setting `vpn_mode = "namespace"` on a Lima holder. Run `th config check` and `th ssh install` to regenerate the VPN aliases. They use the guest's pinned SSH alias to reach each VPN. Tailscale keeps using the guest's own network.
+- A tunnel is no longer reported as `degraded` because a server behind it does not answer. `th status` and `th tunnel status` now show the tunnel's own state and each unreachable server separately, and add `traffic not confirmed` when no server answered. [Check a VPN](docs/tunnels.md#renew-a-vpn-or-restore-a-route)
+- In namespace mode, AnyConnect and GlobalProtect tunnels are now tested without relying on your servers. If none answers, TunnelHolder asks the DNS servers that the VPN supplied. An answer confirms the tunnel, and silence from servers that answered at the start marks it `degraded`. Update the holder and renew the VPN once to turn this on. [How it works](docs/tunnels.md#renew-a-vpn-or-restore-a-route)
+- A refused connection is reported as `refused`. It shows that the tunnel carries traffic. Update the holder to see it; an older holder still reports `no response`.
+- Set `optional = true` on a destination to let `th check` warn without failing when that server is unreachable or refuses the login. [Destination settings](docs/configuration.md#fields-and-defaults)
+- `th status --json` adds `traffic` and `destinations` to each tunnel. `state` keeps its values, but a program that treated `degraded` as an unreachable server should now read `destinations`. [JSON fields](docs/json.md)
+- Existing configurations keep system mode by default. `th config show` now includes `vpn_mode = "system"` for Lima holders that use the default.
+
 ## 0.4.1 — 2026-12-19
 
 - Documentation only. The README now shows the [TunnelHolder GUI](https://github.com/flin2/tunnelholder-gui) and explains how to install and update both the CLI and the optional GUI. It also links to a [LaunchViaTunnel guide](https://github.com/flin2/launch-via-tunnel/blob/main/docs/tunnelholder.md) for using TunnelHolder SSH aliases with selected macOS apps.

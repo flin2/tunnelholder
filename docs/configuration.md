@@ -25,7 +25,7 @@ Replace `NAME` with a name that starts with a lower-case letter and uses lower-c
 | `[holder.NAME]` | `network` | `lima` | no | `"user"` | User-mode NAT or `"vz-nat"` on a Mac. |
 | `[holder.NAME]` | `start_timeout` | `lima` | no | `"90s"` | Time budget for lifecycle operations and Tailscale readiness. |
 | `[holder.NAME]` | `ssh` | `ssh` | yes | Unset | SSH alias or `user@host`. For a custom port, set `Port` on an alias in your SSH config and use that alias here. |
-| `[holder.NAME]` | `vpn_mode` | `ssh`, `local` | no | `"system"` | `"system"` installs VPN host routes in the holder's routing table. `"namespace"` runs the VPN without root in a private network namespace on a Linux holder. |
+| `[holder.NAME]` | `vpn_mode` | `lima`, `ssh`, `local` | no | `"system"` | `"system"` installs VPN host routes in the holder's routing table. `"namespace"` runs the VPN without root in a private network namespace on a Linux holder. |
 | `[tunnel.NAME]` | `kind` | All | yes | Unset | `"anyconnect"`, `"globalprotect"`, `"openvpn"` or `"tailscale"`. |
 | `[tunnel.NAME]` | `server` | `anyconnect`, `globalprotect` | yes | Unset | VPN host name. AnyConnect also accepts an HTTPS URL with a group path. |
 | `[tunnel.NAME]` | `user` | `globalprotect`, `openvpn` | no | Unset | For GlobalProtect, the expected account. A different login produces a warning. For OpenVPN, the username sent. If omitted, the client asks in the terminal. |
@@ -47,6 +47,7 @@ Replace `NAME` with a name that starts with a lower-case letter and uses lower-c
 | `[destination.NAME]` | `routes` | All | no | `["direct"]` without a tunnel, otherwise `[default_holder]` | Ordered list of `"direct"` and holder names. |
 | `[destination.NAME]` | `key` | All | no | Unset | Name of a `[key.NAME]` table. |
 | `[destination.NAME]` | `master` | All | no | `false` | Open this destination's first route with `th master up` without arguments. |
+| `[destination.NAME]` | `optional` | All | no | `false` | Let `th check` warn about this server without failing when it does not answer or refuses the login. Its tunnel, route, SSH alias and key are still required. |
 | `[destination.NAME]` | `persist` | All | no | From `[ssh].persist` | Idle lifetime of the route's shared SSH connection. |
 | `[key.NAME]` | `file` | All | yes | Unset | Private key path. The public key uses the same path plus `.pub`. |
 | `[key.NAME]` | `lifetime` | All | no | `"7d"` | Time the agent authorizes the key after unlock. |
@@ -59,7 +60,7 @@ Use ports from 1 to 65535 and durations of at most 2,147,483,647 seconds. Give `
 
 ## VPN mode
 
-Set `vpn_mode = "namespace"` in the holder's table to use the [Linux holder without root](holders.md#linux-holder-without-root) setup. The setting applies to AnyConnect, GlobalProtect and OpenVPN on that holder. Tailscale uses the holder's own network. A Lima holder rejects the field with `field-for-kind`. On a client other than Linux, `th config check` rejects namespace mode on a `local` holder with `invalid-value` and the message `must be "system" on a client that is not Linux`.
+Set `vpn_mode = "namespace"` in the holder's table to run AnyConnect, GlobalProtect and OpenVPN in private network namespaces. Use the setup for a [managed Lima holder](holders.md#namespace-mode-on-lima) or an [SSH or local Linux holder](holders.md#linux-holder-without-root). Tailscale uses the holder's own network in either mode. On a client other than Linux, `th config check` rejects namespace mode on a `local` holder with `invalid-value` and the message `must be "system" on a client that is not Linux`.
 
 System mode adds host routes to the holder's routing table. Every account on the holder uses those routes while the tunnel is up. Configured AnyConnect and GlobalProtect hostnames that need the VPN's DNS also get [temporary entries in the holder's hosts file](tunnels.md#vpn-only-hostnames). Use namespace mode when other accounts should have separate routing.
 

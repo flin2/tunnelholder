@@ -104,6 +104,7 @@ def _route(origin: names.AliasOrigin, config: Config) -> _Route:
     if origin.route != "direct":
         assert origin.route is not None
         holder = config.holders[origin.route]
+        target = origin.route if holder.kind == "lima" else holder.ssh
         tunnel = destination.tunnel
         if (
             holder.vpn_mode == "namespace"
@@ -114,12 +115,9 @@ def _route(origin: names.AliasOrigin, config: Config) -> _Route:
                 destination.host,
                 destination.port,
                 destination.user,
-                relay=_Relay(origin.route, tunnel, holder.ssh),
+                relay=_Relay(origin.route, tunnel, target),
             )
-        if holder.kind == "lima":
-            jump = origin.route
-        elif holder.kind == "ssh":
-            jump = holder.ssh
+        jump = target
     return _Route(destination.host, destination.port, destination.user, jump)
 
 

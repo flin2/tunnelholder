@@ -121,8 +121,8 @@ def test_enrollment_on_start_terminal(
     result = run_th("tunnel", "up", "tailnet", tty=True)
     assert result.returncode == 0, result.stdout
     assert _LOGIN in result.stdout
-    assert "degraded" in result.stdout
-    assert "100.64.0.2:2222" in result.stdout
+    assert "'tailnet' is up, traffic not confirmed." in result.stdout
+    assert "No TCP response from 100.64.0.2:2222" in result.stdout
     client = re.sub(r"[^a-z0-9-]", "-", socket.gethostname().partition(".")[0].lower())
     enrollment = [
         "up",
@@ -417,7 +417,7 @@ def test_report_paths_and_probes(
     )
     result = run_th("tunnel", "status", "tailnet")
     assert result.returncode == 0, result.stderr
-    assert "Running, alice-vm, degraded" in result.stdout
+    assert "Running, alice-vm, traffic not confirmed" in result.stdout
     for host, path in expected.items():
         assert f"{host}: {path}" in result.stdout
     assert _args(calls, "tailscale") == [["status", "--json"]] * 2

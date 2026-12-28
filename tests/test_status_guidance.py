@@ -201,7 +201,18 @@ device = "desired-{holder}"
     ]
 
 
-def test_status_guides_degraded_tunnel_to_targeted_report(th_env, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "reply, optional, traffic, result, guided",
+    [
+        ({"ok": False}, False, ", traffic not confirmed", "no response", True),
+        ({"ok": False}, True, ", traffic not confirmed", "no response", False),
+        ({"ok": False, "refused": True}, False, "", "refused", False),
+    ],
+    ids=["silent", "optional", "refused"],
+)
+def test_status_reports_an_unreachable_destination_beside_its_tunnel(
+    th_env, monkeypatch, capsys, reply, optional, traffic, result, guided
+):
     env, _ = th_env
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -214,12 +225,12 @@ def test_status_guides_degraded_tunnel_to_targeted_report(th_env, monkeypatch, c
                 "tailnet": {"backend_state": "Running", "device": None, "paths": {}}
             }
         assert payload["sections"] == ["probes"]
-        return 0, {"probes": [{"host": "service.example.org", "port": 22, "ok": False}]}
+        return 0, {"probes": [{"host": "service.example.org", "port": 22, **reply}]}
 
     monkeypatch.setattr(interface, "run_session", session)
     _configure(
         env,
-        """
+        f"""
 [holder.local]
 kind = "local"
 
@@ -231,11 +242,20 @@ host = "service.example.org"
 tunnel = "tailnet"
 routes = ["local"]
 master = false
+optional = {str(optional).lower()}
 """,
     )
     assert cli.main(["status"]) == 0
-    result = capsys.readouterr()
-    assert not result.err
-    rows, actions = _actions(result.out)
-    assert "Tunnel tailnet on local: degraded (Running)" in rows.splitlines()
-    assert actions == ["  th tunnel status tailnet --on local"]
+    printed = capsys.readouterr()
+    assert not printed.err
+    if guided:
+        rows, actions = _actions(printed.out)
+        assert actions == ["  th tunnel status tailnet --on local"]
+    else:
+        rows = printed.out
+        assert "Suggested actions" not in rows
+    lines = rows.splitlines()
+    tunnel = lines.index(f"Tunnel tailnet on local: up (Running){traffic}")
+    assert lines[tunnel + 1] == (
+        f"  Destination service (service.example.org:22): {result}"
+    )

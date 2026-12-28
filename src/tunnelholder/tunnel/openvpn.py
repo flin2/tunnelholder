@@ -17,6 +17,7 @@ from ..errors import ActionFailed, Problem
 from ..holder import records
 from ..holder.interface import program_version
 from . import handoff, login, netns, ovpn, ovpn_mgmt
+from . import probes as tcp
 from .openconnect import (
     _NAMESPACE_FIXES,
     Env,
@@ -34,6 +35,7 @@ from .openconnect import (
     _other_interfaces,
     _prepare_log,
     _probe_results,
+    _probe_rows,
     _probe_targets,
     _probes,
     _program,
@@ -838,11 +840,6 @@ def start(body: dict, result: login.LoginResult, env: Env) -> None:
         results = _probe_results(addresses, probes, observed)
     else:
         results = _probes(probes, env, verified=checked.targets)
-    failed = [
-        f"{host}:{port}"
-        for (host, port), ok in zip(probes, results, strict=True)
-        if not ok
-    ]
     with _change(env) as directory:
         record = records.read(name, env)
         if record != verified:
@@ -856,13 +853,7 @@ def start(body: dict, result: login.LoginResult, env: Env) -> None:
                 _require_no_link(record["interface"], _with_ip(checked.ip, env))
             _remove(name, directory, env)
             raise _startup_failure(name, directory / f"{name}.log", offset)
-        if failed:
-            output.warn(
-                f"Tunnel {name!r} is degraded. "
-                f"No TCP response from {', '.join(failed)}."
-            )
-        else:
-            output.note(f"Tunnel {name!r} is up.")
+        tcp.show_start(name, _probe_rows(probes, results))
 
 
 def stop(name: str, record: records.TunnelRecord, env: Env) -> None:

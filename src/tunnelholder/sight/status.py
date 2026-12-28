@@ -11,6 +11,7 @@ from ..holder import interface, lima
 from ..ssh.keys import key_state
 from ..ssh.masters import master_state
 from ..ssh.render import RenderedAlias, render
+from ..tunnel.probes import result_of
 from ..tunnel.status import (
     REPORT_TIMEOUT,
     TailnetObservation,
@@ -147,6 +148,7 @@ def _vpn_fields(observation: VpnObservation) -> dict:
     record = observation.entry["record"]
     return {
         "state": state,
+        "traffic": observation.traffic(),
         "interface": record["interface"],
         "since": record["started"],
     }
@@ -172,7 +174,30 @@ def _tailnet_fields(observation: TailnetObservation) -> dict:
     if backend is None:
         return {"state": "unknown", "path": "unknown"}
     path, region = _tailnet_path(backend["paths"])
-    return {"state": observation.health(), "path": path, "region": region}
+    return {
+        "state": observation.health(),
+        "traffic": observation.traffic(),
+        "path": path,
+        "region": region,
+    }
+
+
+def _destination_rows(
+    config: Config, holder: str, tunnel: str, probes: Sequence[Mapping]
+) -> list[dict]:
+    """Pair each destination on this tunnel and holder with its probe, if any."""
+    results = {(probe["host"], probe["port"]): result_of(probe) for probe in probes}
+    return [
+        {
+            "name": name,
+            "host": spec.host,
+            "port": spec.port,
+            "optional": spec.optional,
+            "result": results.get((spec.host, spec.port)),
+        }
+        for name, spec in config.destinations.items()
+        if spec.tunnel == tunnel and holder in spec.routes
+    ]
 
 
 def _tunnel_rows(
@@ -195,10 +220,14 @@ def _tunnel_rows(
             "holder": holder,
             "state": "unknown",
             "expected": name in expected,
+            "traffic": None,
             "interface": None,
             "since": None,
             "path": "unknown" if spec.kind == "tailscale" else None,
             "region": None,
+            "destinations": _destination_rows(
+                config, holder, name, getattr(tailnet or vpn, "probes", ())
+            ),
         }
         if tailnet is not None:
             row.update(_tailnet_fields(tailnet))

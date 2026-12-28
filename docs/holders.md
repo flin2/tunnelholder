@@ -6,7 +6,7 @@ A holder is the Linux machine that runs the tunnels. Choose one of three kinds:
 - [Existing Linux holder](#existing-linux-holder), `kind = "ssh"`: a Linux machine or VM that your Mac or Linux client already reaches over SSH.
 - [Linux workstation as its own holder](#linux-workstation-as-its-own-holder), `kind = "local"`: the Linux computer you work at runs the VPN itself.
 
-Use [namespace mode](#linux-holder-without-root) on an SSH or local holder if you need to run the VPN without root.
+Use namespace mode to run the VPN without root in a [managed Lima guest](#namespace-mode-on-lima) or on an [SSH or local Linux holder](#linux-holder-without-root).
 
 ## Lima
 
@@ -25,6 +25,12 @@ For a stopped guest use `th holder start vm`. `th holder restart vm` disconnects
 After upgrading all clients that use the guest, run `th holder update vm` to update the holder package if needed and refresh installed Tailscale. If you add a tailnet after VM creation, run `th holder provision vm` first. Provision installs the service and Tailscale when a configured destination expects it on that guest. For VPNs that a destination routes through the guest, it installs OpenConnect, `vpn-slice` and `dig` for AnyConnect or GlobalProtect and OpenVPN for an OpenVPN tunnel. Creation and provisioning also prepare `/dev/net/tun` for these VPNs and load its kernel module at guest boot. A tunnel's `extra_hosts` alone do not trigger this setup. To apply this setup after adding a VPN or on a guest whose package is already current, run `th holder provision vm` from your Mac with your holder's name.
 
 The Tailscale updater downloads the official static build over HTTPS, checks its archive name and SHA-256, and switches both binaries together. An update briefly interrupts Tailscale traffic and keeps management SSH available. A failed service start restores the previous version when one exists. Confirm the route after an update with `th tunnel status tailnet` and `th check office-vm` when using the [full example](../examples/config.toml).
+
+### Namespace mode on Lima
+
+On your Mac, set `vpn_mode = "namespace"` in your existing `[holder.vm]` table. Keep VPN and Tailscale destinations routed through `vm`. VPN aliases use the pinned `vm` management alias to run a relay in the VPN's namespace. Tailscale destinations continue to use SSH forwarding through the guest's own network.
+
+Run `th config check` and `th ssh install` on the Mac. For a new holder, use `th holder create vm` to create and provision the guest. For an existing holder, run `th doctor` to check namespace and TUN access and the required programs. If a newly configured VPN needs its packages or TUN setup, run `th holder provision vm`. For a VPN already running in system mode, follow the [steps to switch modes](tunnels.md#start-check-and-stop-in-namespace-mode) when you are ready to disconnect it.
 
 ### Guest clock after sleep
 

@@ -465,13 +465,22 @@ def _namespace_holder(config, name):
     return replace(config, holders={**config.holders, name: holder})
 
 
-def test_lima_request_mode(config):
-    assert config.holders["store"].vpn_mode is None
+def test_lima_default_request_mode(config):
+    assert config.holders["store"].vpn_mode == "system"
     assert interface.holder_mode(config.holders["store"]) == "system"
     assert (
         interface.request_payload(config, _MAX_NAME, "store", replace=False)["mode"]
         == "system"
     )
+
+
+def test_lima_namespace_requests_keep_tailnet_in_system_mode(config):
+    config = _namespace_holder(config, "store")
+    for name, mode in ((_MAX_NAME, "namespace"), ("tailnet", "system")):
+        assert (
+            interface.request_payload(config, name, "store", replace=False)["mode"]
+            == mode
+        )
 
 
 def test_round_trips(th_env, config, loopback_holder, calls):

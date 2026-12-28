@@ -419,9 +419,9 @@ def test_replace_refused_before_login_and_under_lock(vpn, state, calls):
     _clean(vpn, state)
 
 
-def test_report_degraded_and_refuse_mismatch(vpn, state, calls):
+def test_report_silent_destination_and_refuse_mismatch(vpn, state, calls):
     vpn.configure("holder", probe=True)
-    _success(vpn.invoke("up"), "Tunnel 'vpn' is degraded.")
+    _success(vpn.invoke("up"), "Tunnel 'vpn' is up, traffic not confirmed.")
     conf = load_config(vpn.config, env=vpn.env)
     code, report = interface.run_session(
         conf,
@@ -602,7 +602,7 @@ def test_stop_during_start_probes(th_env, state, monkeypatch, restart):
         if restart:
             monkeypatch.setattr(openvpn, "_probes", probes)
             openvpn.start(newer, result, env)
-        return [True]
+        return ["ok"]
 
     monkeypatch.setattr(openvpn, "_probes", stopped)
     with pytest.raises(ActionFailed) as error:
@@ -637,7 +637,7 @@ def test_probe_only_verified_addresses(th_env, state, monkeypatch, capsys, chang
     monkeypatch.setattr(socket, "create_connection", connect)
     openvpn.start(*_start_inputs(host), env)
     assert dialed == ([] if changed else [("127.0.0.8", 22)])
-    assert ("degraded" in capsys.readouterr().err) == changed
+    assert ("traffic not confirmed" in capsys.readouterr().err) == changed
     with openvpn._change(env):
         openvpn.stop(_NAME, records.read(_NAME, env), env)
 

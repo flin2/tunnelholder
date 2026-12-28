@@ -6,6 +6,7 @@ cpus = 1
 memory = "1GiB"
 disk = "4GiB"
 ssh_port = 2223                   # loopback port for managing the VM
+# vpn_mode = "namespace"         # run each VPN in a private network namespace
 
 [holder.office]                   # an existing Linux machine
 kind = "ssh"

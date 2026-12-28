@@ -73,23 +73,29 @@ def relay_config(th_env):
     return path
 
 
-@pytest.mark.parametrize("kind", ["ssh", "local"])
+@pytest.mark.parametrize("kind", ["ssh", "lima", "local"])
 def test_relay_stanza(th_env, run_th, relay_config, kind):
     env, home = th_env
     chain = ["cluster-lab", ["login.example.edu", 22, "alice"], ["relay", "campus"]]
+    if kind != "ssh":
+        text = _RELAY_EXAMPLE.replace(
+            'kind = "ssh"\nssh = "alice@lab.example.edu"', f'kind = "{kind}"'
+        )
+        relay_config.write_text(text, encoding="utf-8")
     if kind == "local":
         if sys.platform != "linux":
             pytest.skip("a local namespace-mode holder needs a Linux client")
-        text = _RELAY_EXAMPLE.replace(
-            'kind = "ssh"\nssh = "alice@lab.example.edu"', 'kind = "local"'
-        )
-        relay_config.write_text(text, encoding="utf-8")
         proxy = shlex.join([*_local_command(), *_RELAY_ARGS]).replace("%", "%%")
     else:
-        chain.append("alice@lab.example.edu")
+        target = "alice@lab.example.edu"
+        if kind == "lima":
+            target = "lab"
+            chain.append(["127.0.0.1", 2223, _login_name()])
+        else:
+            chain.append(target)
         quote = """'"'"'"""
         proxy = (
-            "ssh -T -o RemoteCommand=none -- alice@lab.example.edu "
+            f"ssh -T -o RemoteCommand=none -- {target} "
             f"'exec /bin/sh -c {quote}{_LAUNCHER}{quote} "
             "tunnelholder agent relay --holder lab campus login.example.edu 22'"
         )
@@ -97,7 +103,7 @@ def test_relay_stanza(th_env, run_th, relay_config, kind):
     result = run_th("ssh", "show")
     assert result.returncode == 0, result.stderr
     assert (
-        result.stdout.split("\n\n", 1)[1]
+        result.stdout.rsplit("\n\n", 1)[1]
         == f"""\
 Host cluster-lab
     HostName login.example.edu
@@ -117,12 +123,28 @@ Host cluster-lab
     effective = _ssh_options(env, rendered, "cluster-lab")
     assert effective["proxycommand"] == [proxy]
     assert effective["proxyjump"] in ([], ["none"])
+    if kind == "lima":
+        management = _ssh_options(env, rendered, "lab")
+        assert management["hostname"] == ["127.0.0.1"]
+        assert management["port"] == ["2223"]
+        assert management["stricthostkeychecking"] in (["yes"], ["true"])
+        assert management["userknownhostsfile"] == [
+            str(paths.ssh_known_hosts_path("lab", env))
+        ]
 
 
-def test_relay_selection_requires_namespace_and_vpn(th_env, relay_config):
+@pytest.mark.parametrize("kind", ["ssh", "lima"])
+def test_relay_selection_requires_namespace_and_vpn(th_env, relay_config, kind):
     env, _ = th_env
+    text = _RELAY_EXAMPLE
+    target = "alice@lab.example.edu"
+    if kind == "lima":
+        text = text.replace(
+            'kind = "ssh"\nssh = "alice@lab.example.edu"', 'kind = "lima"'
+        )
+        target = "lab"
     relay_config.write_text(
-        _RELAY_EXAMPLE.replace('routes = ["lab"]', 'routes = ["lab", "office"]')
+        text.replace('routes = ["lab"]', 'routes = ["lab", "office"]')
         + """
 [holder.office]
 kind = "ssh"
@@ -147,12 +169,12 @@ routes = ["lab"]
         for alias in render(load_config(relay_config, env), env)
     }
     assert "ProxyCommand" in aliases["cluster-lab"]
-    for name, target in (
+    for name, jump in (
         ("cluster-office", "alice@office.example.edu"),
-        ("directly-reachable-lab", "alice@lab.example.edu"),
-        ("mesh-lab", "alice@lab.example.edu"),
+        ("directly-reachable-lab", target),
+        ("mesh-lab", target),
     ):
-        assert aliases[name]["ProxyJump"] == target
+        assert aliases[name]["ProxyJump"] == jump
         assert "ProxyCommand" not in aliases[name]
 
 

@@ -1,6 +1,6 @@
 # SSH aliases, keys and shared connections
 
-TunnelHolder generates `cluster` for a direct route and `cluster-vm` or `cluster-office` for a route through its named holder. `ProxyJump` forwards the stream through an SSH or Lima holder in the usual case. A VPN alias through a namespace-mode holder uses `ProxyCommand` to run the tunnel's SSH relay. The client authenticates to the destination in both cases. A Lima management alias such as `vm` uses Lima's guest identity and a dedicated pinned host-key file under `~/.ssh/tunnelholder/`.
+TunnelHolder generates `cluster` for a direct route and `cluster-vm` or `cluster-office` for a route through its named holder. `ProxyJump` forwards the stream through an SSH or Lima holder in the usual case. A VPN alias through a namespace-mode holder uses `ProxyCommand` to run the tunnel's SSH relay. The client authenticates to the destination in both cases. A Lima management alias such as `vm` uses Lima's guest identity and a dedicated pinned host-key file under `~/.ssh/tunnelholder/`. The Lima relay connects through that same management alias.
 
 ## Install and check
 
@@ -32,7 +32,7 @@ After provisioning the holder and [starting the VPN in namespace mode](tunnels.m
 ssh -F "$HOME/.ssh/tunnelholder-relay.conf" -S none -o ControlMaster=no cluster-office
 ```
 
-With `-F`, the destination connection reads the named file and any files it includes. Settings from your usual SSH configuration, such as `IdentityAgent`, apply only if provided to this connection. If the tool that manages your SSH configuration preserves an `Include` line, you can add `Include ~/.ssh/tunnelholder-relay.conf` there and remove any duplicate `Host` stanzas first, then connect with `ssh cluster-office`. [OpenSSH options](https://man.openbsd.org/ssh.1)
+With `-F`, the destination connection reads the named file and any files it includes. Settings from your usual SSH configuration, such as `IdentityAgent`, apply only if provided to this connection. The relay's SSH connection uses your usual SSH configuration. For Lima, make the pinned management alias available there. If the tool that manages your SSH configuration preserves an `Include` line, you can add `Include ~/.ssh/tunnelholder-relay.conf` there and remove any duplicate `Host` stanzas first, then connect with `ssh cluster-office`. [OpenSSH options](https://man.openbsd.org/ssh.1)
 
 ## Create and install a key
 

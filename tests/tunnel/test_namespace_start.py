@@ -12,7 +12,7 @@ from standins.driver import State
 from tunnelholder import paths
 from tunnelholder.config.load import load_config
 from tunnelholder.errors import ActionFailed
-from tunnelholder.holder import interface, records
+from tunnelholder.holder import interface, provision, records
 from tunnelholder.tunnel import handoff, login, netns, openconnect
 
 ADDRESS = "192.0.2.8"
@@ -75,6 +75,9 @@ def holder(request, th_env, loopback_holder, state):
     if name == "office":
         home = loopback_holder("vm")
         holder_config = 'kind = "ssh"\nssh = "alice@vm"'
+    elif name == "vm":
+        home = loopback_holder("vm")
+        holder_config = 'kind = "lima"'
     else:
         holder_config = 'kind = "local"'
     target = Holder(
@@ -107,6 +110,14 @@ extra_hosts = ["{ADDRESS}"]
     )
     _reply(state, "openconnect-sso", stdout=ANYCONNECT)
     _reply(state, "gp-saml-gui", stdout=GLOBALPROTECT)
+    if name == "vm":
+        probe = shlex.join(["exec", "/bin/sh", "-c", provision._TUN_PROBE])
+
+        def running_vm(data):
+            data["instances"]["th-vm"] = {"status": "Running"}
+            data["hosts"][name][probe] = {"code": 0}
+
+        state.update(running_vm)
     return target
 
 
@@ -382,6 +393,38 @@ def test_two_tunnels_share_an_address(namespace, run_th, state):
     assert len(state.load()["namespaces"]) == 2
 
 
+@pytest.mark.parametrize("holder", ["vm"], indirect=True)
+def test_lima_namespace_start_check_status_and_stop(namespace, run_th):
+    _ok(run_th("ssh", "install"))
+    _ok(run_th("tunnel", "up", "campus", "--on", "vm"))
+    assert namespace.record()["mode"] == "namespace"
+    detail = run_th("tunnel", "status", "campus", "--on", "vm")
+    _ok(detail)
+    assert "campus on vm: up via camp0 (namespace)" in detail.stdout
+    overview = run_th("status", "--json")
+    _ok(overview)
+    rows = [
+        row
+        for row in json.loads(overview.stdout)["data"]["tunnels"]
+        if row["name"] == "campus"
+    ]
+    assert [(row["name"], row["holder"], row["state"]) for row in rows] == [
+        ("campus", "vm", "up")
+    ]
+    with namespace.config_path.open("a", encoding="utf-8") as config:
+        config.write(
+            f'\n[destination.cluster]\nhost = "{ADDRESS}"\ntunnel = "campus"\n'
+        )
+    _ok(run_th("ssh", "install"))
+    # The existing namespace route covers this address, which has no TCP listener.
+    check = run_th("check", "cluster-vm", "--no-login", "--json")
+    assert check.returncode == 1, (check.stdout, check.stderr)
+    [problem] = json.loads(check.stdout)["problems"]
+    assert problem["code"] == "probe-failed"
+    _ok(run_th("tunnel", "down", "campus", "--on", "vm"))
+    assert namespace.record() is None
+
+
 @pytest.mark.parametrize(
     "scripted, code, message",
     [
@@ -456,8 +499,8 @@ def test_silent_probe_keeps_tunnel_up(namespace, run_th):
     result = run_th("tunnel", "up", "campus")
     _ok(result)
     assert (
-        f"Tunnel 'campus' is degraded. No TCP response from {ADDRESS}:1234."
-        in result.stderr
+        f"Tunnel 'campus' is up, traffic not confirmed. "
+        f"No TCP response from {ADDRESS}:1234." in result.stderr
     )
     assert records.match(namespace.record(), namespace.env).state == "running"
 
@@ -701,6 +744,7 @@ def test_context_uses_only_recorded_addresses(namespace, run_th, state, calls):
             str(helper["pid"]),
             helper["pid_start"],
             "camp0",
+            "--dns",
             "--address",
             ADDRESS,
             "--address",
@@ -711,6 +755,13 @@ def test_context_uses_only_recorded_addresses(namespace, run_th, state, calls):
             "192.0.2.9:22",
         ]
     ]
+    state.update(
+        lambda data: data["namespaces"][str(helper["pid"])].update(dns="silent")
+    )
+    # Released clients refuse a reply with any other field at the top.
+    reply = report()
+    assert reply.keys() == {"context", "routes", "probes"}
+    assert reply["context"]["dns"] == "silent"
     state.update(
         lambda data: data["namespaces"][str(helper["pid"])]["routes"].pop("192.0.2.9")
     )

@@ -184,9 +184,23 @@ For an unsafe legacy renegotiation error, set `legacy_tls = true` in the GlobalP
 
 TunnelHolder prints this when the holder session ended without a message of its own, for example when `ssh` exits with status 255 because the connection to the holder failed or dropped. `ssh` prints its own line above it. On the client, run `th holder status vm` to confirm the holder is reachable and `th tunnel status campus` to see whether a tunnel is still running. If the VPN process started and then exited, check its log on the holder.
 
-### "Tunnel 'campus' is degraded. No TCP response from"
+### "No TCP response from" or "Connection refused by"
 
-Check the destination address and port using the steps below. The VPN can still carry traffic for other hosts.
+The tunnel is up, but the named destination did not accept a connection. Another destination that answers, or a refusal, shows that the tunnel carries traffic, so check the server rather than signing in again. It may be down for maintenance, or it may have a new address. If the destination is configured by IPv4 address, compare it with the address its administrator publishes, update the configuration on the computer where you run `th` and then [renew the VPN](tunnels.md#renew-a-vpn-or-restore-a-route).
+
+To keep `th check` passing while a server you do not depend on is unreachable, set `optional = true` in its `[destination.NAME]`.
+
+### "traffic not confirmed"
+
+No destination on this tunnel answered. That happens when the servers are down or have moved, and also when the VPN stopped passing traffic.
+
+If the first line says `degraded` and a `VPN DNS` line says `no response`, the VPN itself stopped: check the holder's network, then renew the VPN. After sleep or a network change, wait a minute first, because the VPN can reconnect on its own.
+
+With `up`, TunnelHolder has no further evidence. This is the case in system mode, for OpenVPN and for a VPN whose DNS servers do not answer your account. To tell the causes apart:
+
+1. Ask whether the servers are down, or try them from another computer on that network.
+2. If you know another server behind the VPN that should answer, [add it as a destination](configuration.md#add-a-destination), renew the VPN and run `th tunnel status campus` again. One answer confirms the tunnel.
+3. If servers that should be running stay silent, renew the VPN with `--replace` for AnyConnect or GlobalProtect, or [restart OpenVPN](tunnels.md#recover-or-restart-openvpn).
 
 ### TCP answers but the VPN is degraded
 

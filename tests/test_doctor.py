@@ -288,23 +288,42 @@ def test_openvpn_namespace_unavailable(th_env, run_th, state, loopback_holder):
     ]
 
 
-def test_openvpn_lima_doctor(th_env, run_th, state, loopback_holder):
+@pytest.mark.parametrize("mode", ["system", "namespace"])
+def test_openvpn_lima_doctor(th_env, run_th, state, loopback_holder, mode):
     env, _ = th_env
-    _configure(env, _LIMA + _OPENVPN.replace('routes = ["office"]', 'routes = ["vm"]'))
+    namespace = mode == "namespace"
+    text = _OPENVPN + (_TAILNET if namespace else "")
+    _configure(
+        env,
+        _LIMA
+        + f'vpn_mode = "{mode}"\n'
+        + text.replace('routes = ["office"]', 'routes = ["vm"]'),
+    )
     _os_release(loopback_holder("vm"), "ID=alpine\n")
     assert run_th("ssh", "install").returncode == 0
     state.update(
         lambda data: data["instances"].update({"th-vm": {"status": "Running"}})
     )
 
-    report = _doctor(run_th, 0)
+    report = _doctor(run_th, 0, namespace="vm" if namespace else None)
     client, holder = report["data"]["places"]
     assert list(_programs(client)) == ["ssh", "limactl"]
     programs = _programs(holder)
-    assert list(programs) == ["python3", "openvpn", "ip", "sudo", "nft"]
-    assert programs["openvpn"]["install"] == "sudo apk add openvpn"
+    if namespace:
+        assert holder["namespace"] == {
+            "available": True,
+            "reason": None,
+            "detail": None,
+        }
+        assert list(programs) == ["python3", "openvpn", "nft", "tailscale"]
+    else:
+        assert list(programs) == ["python3", "openvpn", "ip", "sudo", "nft"]
+    assert programs["openvpn"]["install"] == (
+        None if namespace else "sudo apk add openvpn"
+    )
     assert programs["python3"]["install"] is None
     assert programs["nft"]["install"] is None
+    assert programs["nft"]["found"]
 
 
 @pytest.mark.parametrize("version", [None, "12.0"])

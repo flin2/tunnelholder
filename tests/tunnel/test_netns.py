@@ -465,7 +465,131 @@ with socket.socket() as server:
             {"address": "10.99.0.3", "port": port, "ok": False},
         ],
     }
+    # The listener is gone, so the peer's kernel refuses the same port.
+    closed = [[vpn.ADDRESSES["b"], port]]
+    assert netns.inspect(*a, device, [], closed, env)["probes"] == [
+        {"address": vpn.ADDRESSES["b"], "port": port, "ok": False, "refused": True}
+    ]
     assert netns.inspect(a[0], a[1] + "0", device, [], [], env) is None
+
+
+_DNS, _MUTE, _QUIET = "10.99.0.53", "10.99.0.54", "10.99.0.4"
+
+# Answer DNS on an extra address of the peer, and take that address away on request.
+_DNS_SERVER = f"""
+import fcntl, socket, struct, threading
+from tunnelholder.tunnel import netns
+control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+alias = "lo:0"
+for request, value in (
+    (netns._SIOCSIFADDR, {_DNS!r}),
+    # The default mask would make every 10.x address local to this namespace.
+    (netns._SIOCSIFNETMASK, "255.255.255.255"),
+):
+    fcntl.ioctl(control, request, netns._ifreq(alias, netns._sockaddr_in(value)))
+server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+server.bind(({_DNS!r}, 53))
+queries = []
+def serve():
+    while True:
+        packet, peer = server.recvfrom(4096)
+        queries.append(packet)
+        # REFUSED, with the question left out. Any reply proves the round trip.
+        server.sendto(packet[:2] + struct.pack("!5H", 0x8005, 0, 0, 0, 0), peer)
+threading.Thread(target=serve, daemon=True).start()
+print("ready", flush=True)
+for command in sys.stdin:
+    if command.strip() == "remove":
+        down = struct.pack("H", 0)
+        fcntl.ioctl(control, netns._SIOCSIFFLAGS, netns._ifreq(alias, down))
+    print(len(queries), b"vpn" in b"".join(queries), flush=True)
+"""
+
+
+@pytest.mark.netns
+def test_vpn_dns_shows_whether_a_silent_tunnel_works(th_env, monkeypatch):
+    env, home = th_env
+    # The child that inspects a namespace is forked and keeps these limits.
+    monkeypatch.setattr(netns, "_PROBE_LIMIT", 2)
+    monkeypatch.setattr(netns, "_DNS_DELAY", 0.3)
+    monkeypatch.setattr(netns, "_DNS_INTERVAL", 0.5)
+    peer, device = vpn.ADDRESSES["b"], vpn.device("a")
+    offered = f"{_DNS} {_MUTE} {_DNS} 127.0.0.1 {peer} 2001:db8::1 junk"
+    with vpn.vpn(home, {**env, "INTERNAL_IP4_DNS": offered}) as (_, helpers, env):
+        a = _identity("a", helpers, env)
+        b = _identity("b", helpers, env)
+
+        def routes():
+            code = "print(open('/proc/net/route').read())"
+            with _inside_namespace(a, env, code) as child:
+                table = child.communicate(timeout=5)[0].strip()
+            return {
+                socket.inet_ntoa(struct.pack("=I", int(row.split()[1], 16)))
+                for row in table.splitlines()[1:]
+            }
+
+        def inspect(addresses, probes, **options):
+            return netns.inspect(*a, device, addresses, probes, env, **options)
+
+        # Loopback, repeated, malformed and already routed servers get no route.
+        assert routes() == {peer, _DNS, _MUTE}
+        with _inside_namespace(b, env, _DNS_SERVER) as server:
+
+            def queries(command="count"):
+                server.stdin.write(f"{command}\n")
+                server.stdin.flush()
+                count, named = _readline(server).split()
+                return int(count), named == "True"
+
+            assert _readline(server) == "ready\n"
+            # Without a name the DNS servers are left alone.
+            assert "dns" not in inspect([peer], [[peer, 9]])
+            assert queries() == (0, False)
+
+            name = {"dns_name": "vpn.example.edu"}
+            assert inspect([peer], [], **name, starting=True)["dns"] == "answered"
+            # Only the server that answered can count as evidence later.
+            assert routes() == {peer, _DNS}
+            asked, named = queries()
+            assert asked >= 1 and named
+
+            # A refusal answers the question, so no DNS query is needed.
+            assert "dns" not in inspect([peer], [[peer, 9]], **name)
+            assert queries()[0] == asked
+
+            code = (
+                "import socket\nfrom tunnelholder.tunnel import netns\n"
+                "control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                f"netns._host_route(control, {device!r}, {_QUIET!r})\n"
+            )
+            with _inside_namespace(a, env, code) as child:
+                child.communicate(timeout=5)
+                assert child.returncode == 0
+            silent = [peer, _QUIET], [[_QUIET, 22]]
+            result = inspect(*silent, **name)
+            assert not result["probes"][0]["ok"] and result["dns"] == "answered"
+
+            queries("remove")
+            result = inspect(*silent, **name)
+            assert not result["probes"][0]["ok"] and result["dns"] == "silent"
+            # A silent DNS server is no fault while a destination answers.
+            assert "dns" not in inspect(silent[0], [[_QUIET, 22], [peer, 9]], **name)
+
+
+@pytest.mark.netns
+def test_a_silent_start_claims_nothing_later(th_env, monkeypatch):
+    env, home = th_env
+    monkeypatch.setattr(netns, "_PROBE_LIMIT", 1)
+    monkeypatch.setattr(netns, "_DNS_DELAY", 0.1)
+    peer, device = vpn.ADDRESSES["b"], vpn.device("a")
+    offered = {**env, "INTERNAL_IP4_DNS": _MUTE}
+    with vpn.vpn(home, offered) as (_, helpers, env):
+        a = _identity("a", helpers, env)
+        for starting in (True, False):
+            result = netns.inspect(
+                *a, device, [peer], [], env, dns_name="vpn", starting=starting
+            )
+            assert result["device"] and "dns" not in result
 
 
 @pytest.mark.netns

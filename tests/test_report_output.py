@@ -20,10 +20,12 @@ _DATA_FIELDS = {
             "holder",
             "state",
             "expected",
+            "traffic",
             "interface",
             "since",
             "path",
             "region",
+            "destinations",
         },
         "routes": {"alias", "destination", "via", "master", "connection", "pid", "age"},
         "keys": {"name", "fingerprint", "agent", "authorized"},
@@ -52,6 +54,7 @@ _PROBLEM_CODES = {
     "route-wrong-interface",
     "default-route-on-tunnel",
     "probe-failed",
+    "tunnel-silent",
     "tailnet-not-running",
     "connection-closed",
     "key-locked",
@@ -371,6 +374,8 @@ routes = ["office"]
         ("missing-route", "route-wrong-interface", "routing"),
         ("default-route", "default-route-on-tunnel", "routing"),
         ("namespace-probe", "probe-failed", "probes"),
+        ("dns-answered", "probe-failed", "probes"),
+        ("dns-silent", "tunnel-silent", "probes"),
     ],
     ids=[
         "healthy",
@@ -379,6 +384,8 @@ routes = ["office"]
         "missing-route",
         "default-route",
         "namespace-probe",
+        "dns-answered",
+        "dns-silent",
     ],
 )
 def test_namespace_health_reports(
@@ -397,7 +404,9 @@ def test_namespace_health_reports(
         state.update(lambda data: data["namespaces"][helper]["routes"].clear())
     elif fault == "default-route":
         state.update(lambda data: data["namespaces"][helper]["default"].append("camp0"))
-    elif fault == "namespace-probe":
+    dns = {"dns-answered": "answered", "dns-silent": "silent"}.get(fault)
+    silent = fault == "namespace-probe" or dns is not None
+    if silent:
         # Send the namespace's probe to an address where the same port is closed.
         record["addresses"][host] = ["127.0.0.2"]
         records.write(record, holder_env)
@@ -406,13 +415,18 @@ def test_namespace_health_reports(
                 {"127.0.0.2": {"dev": "camp0", "host": True}}
             )
         )
+        state.update(lambda data: data["namespaces"][helper].update(dns=dns))
 
     before = len(calls())
     result = run_th("tunnel", "status", "campus")
     _assert_read_only(calls()[before:], "alice@lab")
     assert result.returncode == 0, (result.stdout, result.stderr)
-    healthy = fault is None
+    # A silent destination leaves the tunnel up. Only a fault of its own degrades it.
+    healthy = fault in {None, "namespace-probe", "dns-answered"}
     line = "up via camp0 (namespace)" if healthy else "degraded via camp0"
+    unreachable = silent or fault in {"helper-gone", "unlisted-host"}
+    if fault in {"namespace-probe", "dns-silent"}:
+        line += ", traffic not confirmed"
     assert f"campus on office: {line}" in result.stdout.splitlines()
     office_section = result.stdout.split("campus on office: ", 1)[1].split(
         "campus on plain:", 1
@@ -436,6 +450,25 @@ def test_namespace_health_reports(
     assert [(t["holder"], t["state"], t["interface"]) for t in status["tunnels"]] == [
         ("office", "up" if healthy else "degraded", "camp0"),
         ("plain", "up", "camp0"),
+    ]
+    assert status["tunnels"][1]["traffic"] == "confirmed"
+    observed = status["tunnels"][0]
+    assert ("  VPN DNS: no response" in office_section) == (dns == "silent")
+    assert ("  VPN DNS: ok" in office_section) == (dns == "answered")
+    assert (observed["traffic"] == "confirmed") == (
+        fault in {None, "default-route", "dns-answered"}
+    )
+    assert (observed["traffic"] == "unconfirmed") == (
+        fault in {"namespace-probe", "dns-silent"}
+    )
+    assert observed["destinations"] == [
+        {
+            "name": "cluster",
+            "host": host,
+            "port": port,
+            "optional": False,
+            "result": "no response" if unreachable else "ok",
+        }
     ]
     assert _requests(office) == office_requests
     assert [r["sections"] for r in _requests(plain)] == [
@@ -461,11 +494,11 @@ def test_namespace_health_reports(
         [] if fault == "helper-gone" else [office_requests[1]]
     )
     assert all(r["context"] is None for r in _requests(plain))
-    if fault in {None, "namespace-probe"}:
+    if fault is None or silent:
         assert office_checked[-1]["context"] is None
         assert office_checked[-1]["sections"] == ["probes"]
         assert office_checked[-1]["probes"] == [[host, port]]
-    if fault == "namespace-probe":
+    if silent:
         probes = {
             r["subject"]: r["result"]
             for r in checked["checks"]

@@ -18,12 +18,14 @@ from functools import partial
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import BinaryIO
+from urllib.parse import urlsplit
 
 from .. import names, output, paths, run
 from ..config.schema import OPENCONNECT_KINDS, VPN_KINDS
 from ..errors import ActionFailed, Problem
 from ..holder import records
 from . import login, netns, vpn_dns, vpn_hook, vpn_hosts
+from . import probes as tcp
 from .handoff import _POLL, _signals
 
 _TUNNEL_PREFIXES = ("tun", "vpn-", "tailscale", "th-")
@@ -319,7 +321,7 @@ def _check_fallback_routes(
         details = _route_details(address, env)
         current = next(_devices(details), None)
         if (
-            not vpn_dns._safe_address(ip)
+            not vpn_dns.safe_address(ip)
             or current == "lo"
             or details.startswith(("local ", "broadcast "))
         ):
@@ -742,7 +744,7 @@ def _probe(
     env: Env,
     verified: dict[str, tuple[str, ...]] | None = None,
     resolved: dict[str, tuple[str, ...]] | None = None,
-) -> bool:
+) -> tcp.Result:
     addresses = (
         resolved[host]
         if resolved is not None and host in resolved
@@ -751,19 +753,21 @@ def _probe(
     if not addresses or (
         verified is not None and set(addresses) != set(verified.get(host, ()))
     ):
-        return False
+        return "no response"
     deadline = time.monotonic() + 10
     for address in addresses:
         if paths.test_enabled(env) and not address.startswith("127."):
-            return False
+            return "no response"
         try:
             with socket.create_connection(
                 (address, port), timeout=max(0, deadline - time.monotonic())
             ):
                 pass
+        except ConnectionRefusedError:
+            return "refused"
         except OSError:
-            return False
-    return True
+            return "no response"
+    return "ok"
 
 
 def _probes(
@@ -772,7 +776,7 @@ def _probes(
     *,
     verified: dict[str, tuple[str, ...]] | None = None,
     resolved: dict[str, tuple[str, ...]] | None = None,
-) -> list[bool]:
+) -> list[tcp.Result]:
     """Probe concurrently, so that the slowest probe bounds the total."""
     if not probes:
         return []
@@ -1203,10 +1207,25 @@ def _inspect_namespace(
     addresses: list[str],
     probes: list[list],
     env: Env,
+    *,
+    ask_dns: bool = False,
+    starting: bool = False,
 ) -> dict | None:
-    helper = record["helper"]
+    helper, definition = record["helper"], record["definition"]
+    options = {}
+    # OpenVPN's helper adds no DNS routes, and older records name no server.
+    if ask_dns and definition.get("kind") in OPENCONNECT_KINDS:
+        server = definition.get("server") or ""
+        host = urlsplit(server if "//" in server else f"//{server}").hostname
+        options = {"dns_name": host or "", "starting": starting}
     return netns.inspect(
-        helper["pid"], helper["pid_start"], record["interface"], addresses, probes, env
+        helper["pid"],
+        helper["pid_start"],
+        record["interface"],
+        addresses,
+        probes,
+        env,
+        **options,
     )
 
 
@@ -1263,16 +1282,31 @@ def _probe_targets(
 
 def _probe_results(
     addresses: dict[str, list[str]], probes: Sequence[Sequence], observed: dict | None
-) -> list[bool]:
-    answered = {
-        (probe["address"], probe["port"])
+) -> list[tcp.Result]:
+    answers = {
+        (probe["address"], probe["port"]): tcp.result_of(probe)
         for probe in (observed["probes"] if observed else [])
-        if probe["ok"]
     }
+
+    def combine(host, port):
+        """Accept a host when all its addresses do. Any refusal is still an answer."""
+        results = {
+            answers.get((address, port), "no response")
+            for address in addresses.get(host, ())
+        }
+        if results == {"ok"}:
+            return "ok"
+        return "refused" if "refused" in results else "no response"
+
+    return [combine(host, port) for host, port in probes]
+
+
+def _probe_rows(
+    probes: Sequence[Sequence], results: Sequence[tcp.Result]
+) -> list[dict]:
     return [
-        bool(found := addresses.get(host))
-        and all((address, port) in answered for address in found)
-        for host, port in probes
+        tcp.row(host, port, result)
+        for (host, port), result in zip(probes, results, strict=True)
     ]
 
 
@@ -1298,7 +1332,7 @@ def _launch_namespace(
     old: records.TunnelRecord | None,
     targets: dict[str, tuple[str, ...]],
     env: Env,
-) -> list[bool]:
+) -> tuple[list[tcp.Result], dict | None]:
     from ..holder.interface import _local_command
 
     definition = body["tunnel"]
@@ -1401,12 +1435,15 @@ def _launch_namespace(
             records.write(record, env)
             _verify_namespace(record, routed, env)
             probes = definition["probes"]
-            if not probes:
-                return []
             observed = _inspect_namespace(
-                record, [], _probe_targets(addresses, probes), env
+                record,
+                routed,
+                _probe_targets(addresses, probes),
+                env,
+                ask_dns=True,
+                starting=True,
             )
-            return _probe_results(addresses, probes, observed)
+            return _probe_results(addresses, probes, observed), observed
     except BaseException as error:
         failure = (
             _failure("start-failed", f"Cannot start {name!r}. See {log}.")
@@ -1438,12 +1475,15 @@ def _launch_namespace(
 def start(body: dict, result: login.LoginResult, env: Env) -> None:
     """Launch after login and roll back if readiness or route verification fails."""
     probes = body["tunnel"]["probes"]
+    observed = None
     with _change(env) as directory:
         old, targets = _check_start(body, env)
         if old and not body["replace"]:
             raise _failure("tunnel-running", "The tunnel is already running.")
         if body["mode"] == "namespace":
-            results = _launch_namespace(body, result, directory, old, targets, env)
+            results, observed = _launch_namespace(
+                body, result, directory, old, targets, env
+            )
         else:
             verified = _launch(body, result, directory, old, targets, env)
     if body["mode"] == "system":
@@ -1457,18 +1497,11 @@ def start(body: dict, result: login.LoginResult, env: Env) -> None:
                 for host, _ in probes
             }
         results = _probes(probes, env, resolved=resolved)
-    name = body["tunnel"]["name"]
-    failed = [
-        f"{host}:{port}"
-        for (host, port), ok in zip(probes, results, strict=True)
-        if not ok
-    ]
-    if failed:
-        output.warn(
-            f"Tunnel {name!r} is degraded. No TCP response from {', '.join(failed)}."
-        )
-    else:
-        output.note(f"Tunnel {name!r} is up.")
+    tcp.show_start(
+        body["tunnel"]["name"],
+        _probe_rows(probes, results),
+        dns=(observed or {}).get("dns"),
+    )
 
 
 def report_tunnels(tunnels: list[str] | None, env: Env) -> list[dict]:
@@ -1549,7 +1582,9 @@ def report_context(
             for host in requested
         }
         targets = _probe_targets(addresses, probes) if "probes" in sections else []
-        observed = _inspect_namespace(record, routed, targets, env)
+        observed = _inspect_namespace(
+            record, routed, targets, env, ask_dns="probes" in sections
+        )
     available = observed is not None
     reply = {"context": {"tunnel": context, "available": available}}
     if "routes" in sections:
@@ -1568,12 +1603,12 @@ def report_context(
             "default": observed["default"] if available else [],
         }
     if "probes" in sections:
-        reply["probes"] = [
-            {"host": host, "port": port, "ok": ok}
-            for (host, port), ok in zip(
-                probes, _probe_results(addresses, probes, observed), strict=True
-            )
-        ]
+        reply["probes"] = _probe_rows(
+            probes, _probe_results(addresses, probes, observed)
+        )
+        if observed and "dns" in observed:
+            # Clients refuse an unknown field beside the requested sections.
+            reply["context"]["dns"] = observed["dns"]
     return reply
 
 
@@ -1611,9 +1646,4 @@ def report_probes(
     probes: list[list], env: Env, *, resolved: dict[str, tuple[str, ...]] | None = None
 ) -> list[dict]:
     """Observe TCP connectivity to the requested destinations."""
-    return [
-        {"host": host, "port": port, "ok": ok}
-        for (host, port), ok in zip(
-            probes, _probes(probes, env, resolved=resolved), strict=True
-        )
-    ]
+    return _probe_rows(probes, _probes(probes, env, resolved=resolved))

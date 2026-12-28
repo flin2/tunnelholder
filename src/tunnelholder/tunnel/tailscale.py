@@ -12,11 +12,12 @@ from collections.abc import Mapping
 from functools import partial
 from typing import TYPE_CHECKING
 
-from .. import output, run
+from .. import run
 from ..config import duration_seconds
 from ..errors import ActionFailed, Problem
 from ..holder import interface
 from . import handoff, openconnect
+from .probes import show_start
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -211,16 +212,6 @@ def _wait_for_backend(deadline: float, env: Env, runner) -> str:
         _pause(deadline)
 
 
-def _show_start(name: str, probes: list[dict]) -> None:
-    failed = [f"{probe['host']}:{probe['port']}" for probe in probes if not probe["ok"]]
-    if failed:
-        output.warn(
-            f"Tunnel {name!r} is degraded. No TCP response from {', '.join(failed)}."
-        )
-    else:
-        output.note(f"Tunnel {name!r} is up.")
-
-
 def holder_start(request_id: str, definition: dict, env: Env) -> None:
     """Claim a tailnet request and keep enrollment attached to this terminal."""
     try:
@@ -250,7 +241,7 @@ def holder_start(request_id: str, definition: dict, env: Env) -> None:
                     capture=False,
                     runner=runner,
                 )
-            _show_start(
+            show_start(
                 definition["name"], openconnect.report_probes(definition["probes"], env)
             )
     except handoff._Cancelled:
@@ -385,7 +376,7 @@ def client_start(
         report = observe(config, name, holder, env, no_input=no_input)
         tailnet = report["tailnet"]
         if tailnet and tailnet["backend_state"] == "Running":
-            _show_start(name, report["probes"])
+            show_start(name, report["probes"])
             return 0
         device = interface.build_definition(config, name, holder)["device"]
         if tailnet and tailnet["backend_state"] == "NeedsMachineAuth":

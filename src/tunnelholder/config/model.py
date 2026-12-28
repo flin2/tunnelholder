@@ -45,6 +45,7 @@ class Destination:
     user: str | None = None
     tunnel: str | None = None
     key: str | None = None
+    optional: bool = False
 
 
 @dataclass(frozen=True)

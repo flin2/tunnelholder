@@ -718,9 +718,7 @@ def build_definition(
 
 def holder_mode(holder: Holder) -> str:
     """Return the holder's effective VPN mode."""
-    if holder.kind in ("ssh", "local"):
-        return holder.vpn_mode or "system"
-    return "system"
+    return holder.vpn_mode or "system"
 
 
 def request_payload(

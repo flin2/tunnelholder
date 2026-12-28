@@ -18,12 +18,13 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 
 from .. import names, paths
 from ..errors import ActionFailed, ConfigError, Problem
 from ..holder.records import _open_process, _read_process, _start_time
+from . import vpn_dns
 
 _CLONE_NEWUSER = 0x10000000
 _CLONE_NEWNET = 0x40000000
@@ -40,9 +41,15 @@ _SIOCSIFADDR = 0x8916
 _SIOCSIFNETMASK = 0x891C
 _SIOCSIFMTU = 0x8922
 _SIOCADDRT = 0x890B
+_SIOCDELRT = 0x890C
 _RTF_UP = 0x0001
 _RTF_HOST = 0x0004
 _HOST_MASK = "255.255.255.255"
+_PROBE_LIMIT = 10
+# Ask a VPN's DNS servers only once the destinations had time to answer.
+_DNS_DELAY = 1
+_DNS_INTERVAL = 2
+_DNS_SERVERS = 4
 
 
 def _standin(env: Mapping[str, str]) -> bool:
@@ -347,12 +354,50 @@ def _route_table(table: str, addresses: list[str]) -> tuple[dict, list[str]]:
     return routes, defaults
 
 
-def _probe_tcp(probes: list) -> list[dict]:
+def _dns_servers(table: str, device: str, addresses: list[str]) -> list[str]:
+    """Find the host routes that belong to no destination.
+
+    The helper adds one for each DNS server of the VPN, and the start removes those
+    of servers that stay silent. So a server found later answered in this session.
+    """
+    servers = []
+    for row in table.splitlines()[1:]:
+        name, destination, _, flags, _, _, _, mask, *_ = row.split()
+        if name == device and int(flags, 16) & _RTF_UP and int(mask, 16) == 0xFFFFFFFF:
+            address = socket.inet_ntoa(struct.pack("=I", int(destination, 16)))
+            if address not in addresses:
+                servers.append(address)
+    return servers
+
+
+def _probe(
+    probes: list, servers: list[str], name: str, *, starting: bool = False
+) -> tuple[list[dict], set[str], bool]:
+    """Probe destinations and, if they stay silent, ask the VPN's DNS servers.
+
+    Return the TCP results, the servers that answered and whether any was asked.
+    A start asks every server at once and waits for each of them.
+    """
     results = [
         {"address": address, "port": port, "ok": False} for address, port in probes
     ]
-    deadline = time.monotonic() + 10
+    answered = set()
+    began = time.monotonic()
+    deadline = began + _PROBE_LIMIT
+    next_query = began + (0 if starting or not probes else _DNS_DELAY)
+    asked = False
     with ExitStack() as sockets, selectors.DefaultSelector() as selector:
+        clients = {}
+        for server in servers:
+            identifier, query = vpn_dns.liveness_query(name)
+            client = sockets.enter_context(
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            )
+            client.setblocking(False)
+            with suppress(OSError):
+                client.connect((server, 53))
+                clients[server] = client, identifier, query
+                selector.register(client, selectors.EVENT_READ, server)
         for result in results:
             try:
                 address = str(ipaddress.IPv4Address(result["address"]))
@@ -365,15 +410,52 @@ def _probe_tcp(probes: list) -> list[dict]:
                 selector.register(client, selectors.EVENT_WRITE, result)
             elif code == 0:
                 result["ok"] = True
+            elif code == errno.ECONNREFUSED:
+                result["refused"] = True
 
-        while selector.get_map() and (remaining := deadline - time.monotonic()) > 0:
-            for key, _ in selector.select(remaining):
+        while (now := time.monotonic()) < deadline:
+            silent = clients.keys() - answered
+            waiting = len(selector.get_map()) > len(clients)
+            if starting:
+                wanted = silent
+            else:
+                proven = answered or any(r["ok"] or r.get("refused") for r in results)
+                wanted = set() if proven else silent
+            if not waiting and not wanted:
+                break
+            if wanted and now >= next_query:
+                asked = True
+                next_query = now + _DNS_INTERVAL
+                for server in wanted:
+                    client, _, query = clients[server]
+                    try:
+                        client.send(query)
+                    except ConnectionRefusedError:
+                        answered.add(server)
+                    except OSError:
+                        pass
+                continue
+            until = min(deadline, next_query) if wanted else deadline
+            for key, _ in selector.select(until - now):
                 client = key.fileobj
+                if isinstance(key.data, str):
+                    try:
+                        packet = client.recv(4096)
+                    except ConnectionRefusedError:
+                        # Only the server or a router beyond the tunnel sends this.
+                        answered.add(key.data)
+                    except OSError:
+                        pass
+                    else:
+                        if vpn_dns.answers_query(packet, clients[key.data][1]):
+                            answered.add(key.data)
+                    continue
                 selector.unregister(client)
-                key.data["ok"] = (
-                    client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
-                )
-    return results
+                code = client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                key.data["ok"] = code == 0
+                if code == errno.ECONNREFUSED:
+                    key.data["refused"] = True
+    return results, answered, asked
 
 
 def inspect(
@@ -383,9 +465,19 @@ def inspect(
     addresses: list[str],
     probes: list,
     env: Mapping[str, str] = os.environ,
+    *,
+    dns_name: str | None = None,
+    starting: bool = False,
 ) -> dict | None:
+    """Read a namespace's routes and probe through it.
+
+    With dns_name, the addresses must be all the tunnel's destinations. The reply's
+    dns then says whether the VPN's DNS servers answered, if they had to be asked.
+    """
     if _standin(env):
         command = ["inspect", str(pid), pid_start, device]
+        if dns_name is not None:
+            command.append("--dns")
         for address in addresses:
             command.extend(("--address", address))
         for address, port in probes:
@@ -401,16 +493,29 @@ def inspect(
             join(pid, pid_start, env)
         except ActionFailed:
             return None
-        routes, defaults = _route_table(Path("/proc/net/route").read_text(), addresses)
+        table = Path("/proc/net/route").read_text()
+        routes, defaults = _route_table(table, addresses)
         devices = Path("/proc/net/dev").read_text().splitlines()[2:]
-        return {
+        servers = [] if dns_name is None else _dns_servers(table, device, addresses)
+        results, answered, asked = _probe(
+            probes, servers, dns_name or "", starting=starting
+        )
+        reply = {
             "device": any(line.partition(":")[0].strip() == device for line in devices),
             "routes": routes,
             "default": defaults,
-            "probes": _probe_tcp(probes),
+            "probes": results,
         }
+        if starting:
+            _forget_dns(device, [item for item in servers if item not in answered])
+        if answered:
+            reply["dns"] = "answered"
+        elif asked and not starting:
+            if not any(item["ok"] or item.get("refused") for item in results):
+                reply["dns"] = "silent"
+        return reply
 
-    return _child_result(read_namespace, 15)
+    return _child_result(read_namespace, _PROBE_LIMIT + 5)
 
 
 def _sockaddr_in(address: str) -> bytes:
@@ -440,17 +545,43 @@ class _RtEntry(ctypes.Structure):
     ]
 
 
-def _add_host_route(control: socket.socket, device: str, address: str) -> None:
+def _host_route(
+    control: socket.socket, device: str, address: str, request: int = _SIOCADDRT
+) -> None:
     route = _RtEntry()
     # Copy all 16 bytes, including the zero bytes in the family and port.
     route.rt_dst.data[:] = _sockaddr_in(address)
     route.rt_genmask.data[:] = _sockaddr_in(_HOST_MASK)
     route.rt_flags = _RTF_UP | _RTF_HOST
     route.rt_dev = device.encode("ascii")
-    fcntl.ioctl(control, _SIOCADDRT, bytes(route))
+    fcntl.ioctl(control, request, bytes(route))
 
 
-def _configure(device: str, address: str, mtu: int, routes: list[str]) -> None:
+def _forget_dns(device: str, servers: list[str]) -> None:
+    """Drop the routes of DNS servers that gave no evidence at the start."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+        for server in servers:
+            with suppress(OSError):
+                _host_route(control, device, server, _SIOCDELRT)
+
+
+def _vpn_dns(env: Mapping[str, str], address: str, routes: list[str]) -> list[str]:
+    """Read the VPN's DNS servers, leaving out unusable and already routed ones."""
+    servers = []
+    for item in env.get("INTERNAL_IP4_DNS", "").split():
+        try:
+            server = ipaddress.IPv4Address(item)
+        except ipaddress.AddressValueError:
+            continue
+        text = str(server)
+        if vpn_dns.safe_address(server) and text not in {address, *routes, *servers}:
+            servers.append(text)
+    return servers[:_DNS_SERVERS]
+
+
+def _configure(
+    device: str, address: str, mtu: int, routes: list[str], servers: list[str]
+) -> None:
     # The control socket belongs to the network namespace where it was created.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
         fcntl.ioctl(control, _SIOCSIFADDR, _ifreq(device, _sockaddr_in(address)))
@@ -461,7 +592,11 @@ def _configure(device: str, address: str, mtu: int, routes: list[str]) -> None:
             up = struct.unpack_from("H", flags, 16)[0] | _IFF_UP
             fcntl.ioctl(control, _SIOCSIFFLAGS, _ifreq(name, struct.pack("H", up)))
         for route in routes:
-            _add_host_route(control, device, route)
+            _host_route(control, device, route)
+        for server in servers:
+            # These only serve as evidence, so a refusal must not stop the VPN.
+            with suppress(OSError):
+                _host_route(control, device, server)
 
 
 def _write_ready(path: Path, pid_start: str) -> None:
@@ -610,7 +745,8 @@ def agent_namespace(ctx) -> None:
                 (ipv6 / "conf/all/disable_ipv6").write_text("1\n", encoding="ascii")
             tun = _tun_open(ctx.args.device)
             resources.callback(os.close, tun)
-            _configure(ctx.args.device, address, mtu, routes)
+            servers = _vpn_dns(env, address, routes)
+            _configure(ctx.args.device, address, mtu, routes, servers)
             own_start = process_start(os.getpid(), env)
             if own_start is None:
                 raise ValueError("cannot read the helper's process start time")

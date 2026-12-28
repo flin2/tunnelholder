@@ -113,13 +113,25 @@ Tunnel fields are at `data.tunnels[]`.
 | `name` | Configured tunnel name. |
 | `kind` | Tunnel kind, `"anyconnect"`, `"globalprotect"`, `"openvpn"` or `"tailscale"`. |
 | `holder` | Holder for this row. Pass it with `--on` when acting on this tunnel. |
-| `state` | `"up"`, `"degraded"`, `"down"` or `"unknown"`. A VPN running in the other mode is summarized as `"degraded"`. |
+| `state` | `"up"`, `"degraded"`, `"down"` or `"unknown"`. It describes the tunnel itself: its process, interface and routes, and in namespace mode whether the VPN's own DNS servers stopped answering. A destination that does not answer leaves it `"up"`. A VPN running in the other mode is summarized as `"degraded"`. |
 | `expected` | Boolean, true when a destination uses this tunnel through this holder. |
+| `traffic` | Since 0.4.2. `"confirmed"` when at least one destination answered through the tunnel, including by refusing the connection, or when the VPN's DNS server did. `"unconfirmed"` when nothing answered. With `state` `"up"`, either the destinations or the tunnel may then be at fault. `null` when nothing was checked. |
 | `interface` | Recorded VPN device when up or degraded with a record, including a device inside a namespace. Otherwise `null`. |
 | `since` | Recorded VPN start time under the same conditions, in ISO 8601 UTC, or `null`. |
 | `path` | For a tailnet, `"direct"`, `"peer relay"`, `"relay"` or `"unknown"`. For a VPN, `null`. |
 | `region` | Single known relay region when `path` is `"relay"`, or `null`. |
+| `destinations` | Since 0.4.2. Array of the configured destinations that use this tunnel through this holder. Empty when there are none. |
 | `password_helper` | Optional. Present only when both the configured tunnel and its observed record are OpenVPN and the record uses `credentials = "client"`. The state for this client and the recorded start is `"connected"`, `"retrying"`, `"waiting for a code"` or `"stopped"`. |
+
+Destination fields are at `data.tunnels[].destinations[]`.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Configured destination name. |
+| `host` | Configured host name or IPv4 address. |
+| `port` | Configured port as an integer. |
+| `optional` | Boolean from the destination's `optional` setting. |
+| `result` | `"ok"` when the port accepts a TCP connection, `"refused"`, `"no response"`, or `null` when it was not checked. A holder older than 0.4.2 reports a refusal as `"no response"`. |
 
 Generated aliases are at `data.routes[]`.
 
@@ -158,7 +170,7 @@ Each check row is at `data.checks[]`.
 | --- | --- |
 | `group` | In order, `"aliases"`, `"holders"`, `"tunnels"`, `"routing"`, `"probes"`, `"connections"`, `"keys"` and `"logins"`. |
 | `subject` | Name or label for the item being checked. |
-| `result` | `"ok"`, `"fail"` or `"skipped"`. |
+| `result` | `"ok"`, `"fail"`, `"warning"` or `"skipped"`. `"warning"` appears only for a destination with `optional = true` and does not change the exit status. |
 | `detail` | Human-readable observation, failure or reason for skipping. |
 
 ### `th doctor --json`
@@ -298,6 +310,7 @@ The codes below are defined for the status, check and doctor reports. A command 
 | `route-wrong-interface` | A destination route misses the VPN interface. |
 | `default-route-on-tunnel` | Default route uses the VPN interface. |
 | `probe-failed` | Destination TCP probe did not succeed. |
+| `tunnel-silent` | Since 0.4.2. No destination answers through a namespace-mode VPN, and its DNS servers, which answered when it started, do not either. |
 | `tailnet-not-running` | Tailscale backend is unavailable or not running. |
 | `connection-closed` | Required shared SSH connection is down. |
 | `key-locked` | Required key is unavailable or absent from the selected agent. |

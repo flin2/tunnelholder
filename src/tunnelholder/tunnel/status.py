@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, TypeVar
 from ..errors import ActionFailed, Problem
 from ..holder import interface
 from . import answer
+from .probes import Dns, Traffic, traffic
 
 if TYPE_CHECKING:
     from ..config.model import Config, Tunnel
@@ -57,6 +58,7 @@ class VpnObservation:
     holder_mode: str
     context_available: bool
     network_available: bool
+    dns: Dns | None = None
 
     def password_helper(self, holder, name, kind, env):
         if kind == "openvpn" and self.entry is not None:
@@ -73,6 +75,11 @@ class VpnObservation:
         return None
 
     def health(self) -> str:
+        """Judge the tunnel itself. A silent destination does not degrade it.
+
+        The holder reports silent VPN DNS only if a server answered when the tunnel
+        started and no destination answers now.
+        """
         if self.entry is None:
             return "down"
         process, mode = self.entry["process"], self.entry["mode"]
@@ -95,9 +102,24 @@ class VpnObservation:
             )
             and device not in self.routes["default"]
             and all(route["dev"] == device for route in self.routes["hosts"].values())
-            and all(probe["ok"] for probe in self.probes)
+            and self.dns != "silent"
         )
         return "up" if healthy else "degraded"
+
+    def traffic(self) -> Traffic | None:
+        """Look for an answer that came through this tunnel's interface."""
+        if self.health() not in {"up", "degraded"}:
+            return None
+        device = self.entry["record"]["interface"]
+        hosts = self.routes["hosts"]
+        return traffic(
+            (
+                probe
+                for probe in self.probes
+                if hosts.get(probe["host"], {}).get("dev") == device
+            ),
+            self.dns,
+        )
 
 
 @dataclass(frozen=True)
@@ -111,8 +133,10 @@ class TailnetObservation:
             return "unknown"
         if self.backend["backend_state"] != "Running":
             return "down"
-        healthy = self.network_available and all(probe["ok"] for probe in self.probes)
-        return "up" if healthy else "degraded"
+        return "up" if self.network_available else "degraded"
+
+    def traffic(self) -> Traffic | None:
+        return traffic(self.probes)
 
 
 @dataclass(frozen=True)
@@ -353,6 +377,7 @@ def observe_tunnels(
             mode,
             (scoped or {}).get("context", {}).get("available", False),
             scoped is not None and complete,
+            (scoped or {}).get("context", {}).get("dns"),
         )
 
     tailnet_reports = {}

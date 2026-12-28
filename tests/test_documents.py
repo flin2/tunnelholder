@@ -156,6 +156,13 @@ def test_json_reference():
     expected["status"]["data.tunnels[]"] = _DATA_FIELDS["status"]["tunnels"] | {
         "password_helper"
     }
+    expected["status"]["data.tunnels[].destinations[]"] = {
+        "name",
+        "host",
+        "port",
+        "optional",
+        "result",
+    }
     expected["doctor"].update(
         {
             "data.places[]": _DATA_FIELDS["doctor"]["places"] | {"namespace"},

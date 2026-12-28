@@ -13,11 +13,22 @@ from ..ssh.check import _effective_options
 from ..ssh.keys import key_state
 from ..ssh.masters import master_state
 from ..ssh.render import RenderedAlias, render
+from ..tunnel.probes import result_of
 from .status import holder_problem, holder_state, holder_unreachable
 
 _REPORT_TIMEOUT = 20
 _Env = Mapping[str, str]
-_Assertion = Callable[[], str | Problem]
+
+
+@dataclass(frozen=True)
+class _Note:
+    """A row that neither passes nor fails the check."""
+
+    result: str
+    detail: str
+
+
+_Assertion = Callable[[], str | Problem | _Note]
 
 
 @dataclass(frozen=True)
@@ -138,6 +149,8 @@ class _Checks:
                 if isinstance(observation, Problem):
                     self.problems.append(observation)
                     result, detail = "fail", observation.message
+                elif isinstance(observation, _Note):
+                    result, detail = observation.result, observation.detail
                 else:
                     result, detail = "ok", observation
             self.rows.append(
@@ -319,19 +332,31 @@ def _default_route(
     return f"The default route stays off {device}."
 
 
-def _probe(route: _Route, report: dict | Problem) -> str | Problem:
+def _probe(route: _Route, report: dict | Problem, *, kind: str) -> str | Problem:
     if isinstance(report, Problem):
         return report
     host, port = route.endpoint
-    if any(
-        (item["host"], item["port"]) == route.endpoint and item["ok"] is True
+    results = {
+        result_of(item)
         for item in report["probes"]
-    ):
+        if (item["host"], item["port"]) == route.endpoint
+    }
+    if "ok" in results:
         return f"{host}:{port} answers."
     source = f"holder {route.holder}" if route.holder else "the client"
+    outcome = "refused the connection" if "refused" in results else "did not answer"
+    if report.get("context", {}).get("dns") == "silent":
+        # The fault is the tunnel's, so an optional destination does not excuse it.
+        return Problem(
+            "tunnel-silent",
+            f"{route.alias}: nothing answers through tunnel "
+            f"{route.destination.tunnel!r} on {route.holder}, including the VPN's "
+            "DNS servers, which answered when it started.",
+            _restart_fix(route.destination.tunnel, route.holder, kind),
+        )
     return Problem(
         "probe-failed",
-        f"{route.alias}: {host}:{port} did not answer from {source}.",
+        f"{route.alias}: {host}:{port} {outcome} from {source}.",
         f"Check that {host} accepts TCP connections on port {port} from {source}.",
     )
 
@@ -542,7 +567,29 @@ def inspect(
             default = _default_route(name, holder, record, report, kind=kind)
             if isinstance(default, Problem):
                 return default
-        return _probe(route, report)
+        kind = config.tunnels[name].kind if name else ""
+        return _probe(route, report, kind=kind)
+
+    unreachable = set()
+
+    def of_destination(
+        route: _Route, evaluate: Callable[[], str | Problem]
+    ) -> str | Problem | _Note:
+        """Let an optional destination warn about its server instead of failing."""
+        if route.alias in unreachable:
+            return _Note("skipped", "This optional destination is unreachable.")
+        observation = evaluate()
+        if not route.destination.optional or not isinstance(observation, Problem):
+            return observation
+        if observation.code not in {
+            "probe-failed",
+            "connection-closed",
+            "login-refused",
+        }:
+            return observation
+        if observation.code == "probe-failed":
+            unreachable.add(route.alias)
+        return _Note("warning", observation.message)
 
     checks = _Checks()
     checks.group("aliases", ((a.name, partial(_alias, env, a)) for a in aliases))
@@ -567,12 +614,18 @@ def inspect(
             ),
         ),
     )
-    checks.group("probes", ((r.alias, partial(check_probe, r)) for r in routes))
+    checks.group(
+        "probes",
+        (
+            (r.alias, partial(of_destination, r, partial(check_probe, r)))
+            for r in routes
+        ),
+    )
     # th master up opens a destination's first route only (OP-19).
     checks.group(
         "connections",
         (
-            (r.alias, partial(_connection, env, r.alias))
+            (r.alias, partial(of_destination, r, partial(_connection, env, r.alias)))
             for r in routes
             if r.destination.master
             and (r.holder or "direct") == r.destination.routes[0]
@@ -581,7 +634,10 @@ def inspect(
     checks.group("keys", ((k, partial(_key, config, env, k)) for k in keys))
     checks.group(
         "logins",
-        ((r.alias, partial(_login, env, r)) for r in routes),
+        (
+            (r.alias, partial(of_destination, r, partial(_login, env, r)))
+            for r in routes
+        ),
         skip="Disabled by --no-login." if no_login else "",
     )
     return {"checks": checks.rows}, checks.problems

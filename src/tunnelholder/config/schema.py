@@ -87,7 +87,7 @@ FIELDS = (
         "vpn_mode",
         str,
         "Run VPN tunnels in system or namespace mode",
-        ("ssh", "local"),
+        ("lima", "ssh", "local"),
         default="system",
         allowed=("system", "namespace"),
     ),
@@ -221,6 +221,13 @@ FIELDS = (
         "master",
         bool,
         "Opened by `th master up` without arguments",
+        default=False,
+    ),
+    Field(
+        "destination",
+        "optional",
+        bool,
+        "Warn in `th check` when this server is unreachable, without failing",
         default=False,
     ),
     Field(

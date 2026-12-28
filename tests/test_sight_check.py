@@ -11,9 +11,12 @@ import pytest
 
 from tunnelholder import __version__, paths
 from tunnelholder.config import load_config
+from tunnelholder.config.model import SSH, Config, Destination
+from tunnelholder.errors import Problem
 from tunnelholder.holder import interface, records
 from tunnelholder.sight import check, status
 from tunnelholder.tunnel import openconnect
+from tunnelholder.tunnel.probes import row as probe_row
 
 _GROUPS = (
     "aliases",
@@ -466,7 +469,10 @@ routes = ["lab"]
     if command == "status":
         data, _, observed = status.collect_status(config, env)
         assert observed
-        assert data["tunnels"][0]["state"] == "degraded"
+        tunnel = data["tunnels"][0]
+        # A refusal is an answer, so it proves that the tunnel carries traffic.
+        assert (tunnel["state"], tunnel["traffic"]) == ("up", "confirmed")
+        assert [row["result"] for row in tunnel["destinations"]] == ["refused"]
         assert attempted == [(vpn, 22)]
         return
 
@@ -809,3 +815,64 @@ port = {listening_port}
     invalid = _reply(run_th("check", "office", "unknown", "--json"), 2)
     assert invalid["problems"][0]["code"] == "unknown-name"
     assert invalid["data"]["checks"] == []
+
+
+@pytest.mark.parametrize("optional", [True, False])
+@pytest.mark.parametrize("fault", ["silent", "refused", "login"])
+def test_an_optional_destination_warns_without_failing(
+    th_env, monkeypatch, optional, fault
+):
+    env, _ = th_env
+    config = Config(
+        None,
+        {},
+        {},
+        {
+            "spare": Destination(
+                "spare.example", ("direct",), 22, False, "1m", optional=optional
+            ),
+            "main": Destination("main.example", ("direct",), 22, False, "1m"),
+        },
+        {},
+        SSH("1m", 30, 3),
+    )
+    results = {"silent": "no response", "refused": "refused", "login": "ok"}
+    logins = []
+
+    def login(env, route):
+        logins.append(route.alias)
+        if route.alias == "spare" and fault == "login":
+            return Problem("login-refused", "spare: batch login failed.")
+        return "Batch login succeeded."
+
+    monkeypatch.setattr(check, "_alias", lambda *args: "ok")
+    monkeypatch.setattr(check, "_login", login)
+    monkeypatch.setattr(
+        interface,
+        "report_probes",
+        lambda endpoints, env: [
+            probe_row(host, port, results[fault] if host == "spare.example" else "ok")
+            for host, port in endpoints
+        ],
+    )
+    data, problems = check.inspect(config, env, [], no_login=False)
+    outcome = {
+        (item["group"], item["subject"]): item["result"]
+        for item in data["checks"]
+        if item["group"] in {"probes", "logins"}
+    }
+    assert outcome["probes", "main"] == "ok"
+    failing = "logins" if fault == "login" else "probes"
+    if not optional:
+        assert outcome[failing, "spare"] == "fail"
+        assert [problem.code for problem in problems] == [
+            "login-refused" if fault == "login" else "probe-failed"
+        ]
+        assert ("refused the connection" in problems[0].message) == (fault == "refused")
+        return
+    assert not problems
+    assert outcome[failing, "spare"] == "warning"
+    assert outcome["logins", "main"] == "ok"
+    if fault != "login":
+        # An unreachable server is not asked to authenticate.
+        assert outcome["logins", "spare"] == "skipped" and logins == ["main"]

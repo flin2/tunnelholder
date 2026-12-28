@@ -134,7 +134,8 @@ def test_status_queries_only_active_tunnels_and_shares_requests(
             f"live on second: {'degraded' if network_lost else 'up'} via live0"
             in stdout
         )
-        assert "tails on second: Running, node, degraded" in stdout
+        tails = "Running, node" + (", degraded" if network_lost else "")
+        assert f"tails on second: {tails}\n" in stdout
         assert ("TCP shared.example:22: ok" in stdout) is not network_lost
         assert not any(
             f"{name}.example" in stdout
@@ -153,7 +154,7 @@ def test_status_queries_only_active_tunnels_and_shares_requests(
             ("absent", "second", "down"),
             ("mismatch", "second", "degraded"),
             ("wrong", "second", "degraded"),
-            ("tails", "second", "degraded"),
+            ("tails", "second", "degraded" if network_lost else "up"),
         ]
         assert (data["tunnels"][-1]["path"], data["tunnels"][-1]["region"]) == (
             "relay",
@@ -324,13 +325,14 @@ def test_only_local_probe_timeout_allows_independent_namespace_check(monkeypatch
 
 
 @pytest.mark.parametrize("code", [1, 2, 255, -signal.SIGINT])
+@pytest.mark.parametrize("kind", ["local", "lima"])
 def test_namespace_network_uses_separate_requests_and_preserves_partial_results(
-    monkeypatch, code
+    monkeypatch, code, kind
 ):
     vpns = {name: Tunnel("anyconnect") for name in ("alpha", "beta", "idle")}
     config = Config(
         "holder",
-        {"holder": Holder("local", vpn_mode="namespace")},
+        {"holder": Holder(kind, vpn_mode="namespace")},
         {**vpns, "tails": Tunnel("tailscale")},
         {
             name: _destination(f"{name}.example", 22, name, "holder")

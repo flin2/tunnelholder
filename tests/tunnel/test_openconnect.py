@@ -448,12 +448,16 @@ routes = ["{holder}"]
             )
         result = _command(run_th, setup, "up")
         _successful(result)
-        assert f"127.0.0.1:{number}" in result.stderr and "degraded" in result.stderr
+        # The port is bound but not listening, so the kernel refuses it.
+        assert (
+            f"Tunnel 'campus' is up. Connection refused by 127.0.0.1:{number}."
+            in result.stderr
+        )
         record = records.read("campus", holder_env)
         assert records.match(record, holder_env).state == "running"
 
 
-def test_closed_probe_reports_degraded(setup, th_env, state, monkeypatch, capsys):
+def test_closed_probe_leaves_the_tunnel_up(setup, th_env, state, monkeypatch, capsys):
     holder, holder_env, _ = setup
     env, _ = th_env
     config = load_config(paths.config_path(env), env=env)
@@ -467,7 +471,10 @@ def test_closed_probe_reports_degraded(setup, th_env, state, monkeypatch, capsys
     monkeypatch.setattr(openconnect.socket, "create_connection", refused)
     result = openconnect.login.parse(_ANYCONNECT, body["tunnel"])
     openconnect.start(body, result, holder_env)
-    assert "degraded" in capsys.readouterr().err
+    assert (
+        "Tunnel 'campus' is up. Connection refused by 127.0.0.1:1234."
+        in capsys.readouterr().err
+    )
     assert (
         records.match(records.read("campus", holder_env), holder_env).state == "running"
     )
@@ -1008,7 +1015,7 @@ def test_system_dns_routes_then_publishes(
     assert openconnect.preflight(body, env) == (False, [])
     observed.clear()
     _start_dns(body, env)
-    assert "degraded" in capsys.readouterr().err
+    assert "is up, traffic not confirmed." in capsys.readouterr().err
     # Preflight under lock, then publication check for every configured name.
     for host in (alias, _PRIVATE, _PRIVATE.upper(), _PUBLIC):
         assert observed.count(host) == 2

@@ -79,6 +79,8 @@ th holder status NAME
 
 [Create a Lima holder and open your first SSH session](https://github.com/flin2/tunnelholder/blob/main/docs/quick-start.md). Have your VPN sign-in details or OpenVPN profile, and the destination's SSH address and username.
 
+To run VPNs without root in the same guest as Tailscale, [enable namespace mode on the Lima holder](https://github.com/flin2/tunnelholder/blob/main/docs/holders.md#namespace-mode-on-lima).
+
 ## Quick start with your own Linux machine
 
 - [Your Linux desktop runs the VPN itself](https://github.com/flin2/tunnelholder/blob/main/docs/holders.md#linux-workstation-as-its-own-holder).

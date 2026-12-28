@@ -128,7 +128,10 @@ def _holder(
         place["system"], family = _system(
             system["id"], system["id_like"], system["platform"]
         )
-        section = "namespace" if namespace else "programs"
+        sections = ["namespace"] if namespace else []
+        if not namespace or holder.kind == "lima":
+            # The Lima guest's firewall needs nft from the general programs report.
+            sections.append("programs")
         status, reply = interface.run_session(
             config,
             name,
@@ -139,7 +142,7 @@ def _holder(
             batch=True,
             payload={
                 "interface": interface.INTERFACE_VERSION,
-                "sections": [section],
+                "sections": sections,
                 "context": None,
                 "tunnels": None,
                 "hosts": [],
@@ -148,11 +151,10 @@ def _holder(
         )
         if status or reply is None:
             raise ValueError("No programs report.")
+        programs = reply["programs"] if "programs" in sections else []
         if namespace:
             capability = reply["namespace"]
-            programs = capability["programs"]
-        else:
-            programs = reply["programs"]
+            programs = [*programs, *capability["programs"]]
         observed = {
             entry["name"]: (entry["path"], entry["version"]) for entry in programs
         }

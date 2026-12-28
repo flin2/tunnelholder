@@ -144,7 +144,7 @@ def test_defaults(config_cli):
     assert lima.start_timeout == "90s"
     assert duration_seconds(lima.start_timeout) == 90
     assert lima.ssh is None
-    assert lima.vpn_mode is None
+    assert lima.vpn_mode == "system"
     campus = config.tunnels["campus"]
     assert campus.interface == "th-campus"
     assert campus.extra_hosts == ()
@@ -302,36 +302,32 @@ def test_vpn_mode_defaults_and_show(config_cli):
         """,
     )
     config = load_config(path, env)
-    assert (
-        config.holders["office"].vpn_mode == config.holders["lab"].vpn_mode == "system"
-    )
+    assert {holder.vpn_mode for holder in config.holders.values()} == {"system"}
     result = run("show")
     assert result.returncode == 0, result.stderr
     holders = tomllib.loads(result.stdout)["holder"]
-    assert holders["office"]["vpn_mode"] == holders["lab"]["vpn_mode"] == "system"
-    assert "vpn_mode" not in holders["vm"]
+    assert {holder["vpn_mode"] for holder in holders.values()} == {"system"}
 
 
 @pytest.mark.parametrize("mode", ["system", "namespace"])
-def test_ssh_vpn_mode(config_cli, mode):
-    path, env, _ = config_cli
-    write_config(
-        path,
-        f"""
-        [holder.office]
-        kind = "ssh"
-        ssh = "office.example.org"
-        vpn_mode = "{mode}"
-        """,
-    )
-    assert load_config(path, env).holders["office"].vpn_mode == mode
+@pytest.mark.parametrize("kind", ["ssh", "lima"])
+def test_remote_vpn_mode_on_darwin(config_cli, mode, kind, monkeypatch):
+    path, env, run = config_cli
+    ssh = 'ssh = "office.example.org"\n' if kind == "ssh" else ""
+    write_config(path, f'[holder.office]\nkind = "{kind}"\n{ssh}vpn_mode = "{mode}"\n')
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        assert load_config(path, env).holders["office"].vpn_mode == mode
+    result = run("show")
+    assert result.returncode == 0, result.stderr
+    assert tomllib.loads(result.stdout)["holder"]["office"]["vpn_mode"] == mode
 
 
 @pytest.mark.parametrize(
     "kind,mode,code",
     [
         ("local", "other", "invalid-value"),
-        ("lima", "system", "field-for-kind"),
+        ("lima", "other", "invalid-value"),
     ],
 )
 def test_invalid_vpn_mode(config_cli, kind, mode, code):

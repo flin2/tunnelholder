@@ -4,7 +4,7 @@
 
 Start a named VPN from the client where you work. A VPN needs at least one routed host from its destinations or `extra_hosts`. For an OpenVPN file, follow [OpenVPN](#openvpn) below. For AnyConnect or GlobalProtect, install the sign-in helper if needed. On Linux those two kinds need a graphical desktop terminal with `DISPLAY` or `WAYLAND_DISPLAY` set, including when the holder is a separate machine.
 
-For a [namespace-mode holder](holders.md#linux-holder-without-root), follow the [namespace steps below](#start-check-and-stop-in-namespace-mode). In system mode the holder checks prerequisites and tries its normal resolver for routed hostnames before sign-in. The VPN login endpoint must already be reachable. If the terminal prompts for sudo, enter the holder account's password. A managed Lima holder runs without that prompt. Complete SSO and MFA in the window on your client.
+For a holder configured to use [namespace mode](configuration.md#vpn-mode), follow the [namespace steps below](#start-check-and-stop-in-namespace-mode). In system mode the holder checks prerequisites and tries its normal resolver for routed hostnames before sign-in. The VPN login endpoint must already be reachable. If the terminal prompts for sudo, enter the holder account's password. A managed Lima holder runs without that prompt. Complete SSO and MFA in the window on your client.
 
 ```sh
 th tunnel up campus --on vm
@@ -36,7 +36,7 @@ The client-side status improvements work with holders on interface version 3. Up
 
 ## Start, check and stop in namespace mode
 
-After [preparing the namespace-mode holder](holders.md#linux-holder-without-root), run this from the client. The holder checks for the VPN program, tests namespace and TUN access and resolves the VPN's routed hosts to IPv4 before sign-in. There is no sudo prompt. AnyConnect and GlobalProtect sign in through a client window and need a graphical desktop terminal on Linux. [OpenVPN](#openvpn) uses the client terminal when it needs credentials. Expect `Tunnel 'campus' is up.` or a degraded message naming destination ports that did not respond.
+After preparing the [Lima holder](holders.md#namespace-mode-on-lima) or [SSH or local Linux holder](holders.md#linux-holder-without-root), run this from the client. The holder checks for the VPN program, tests namespace and TUN access and resolves the VPN's routed hosts to IPv4 before sign-in. There is no sudo prompt. AnyConnect and GlobalProtect sign in through a client window and need a graphical desktop terminal on Linux. [OpenVPN](#openvpn) uses the client terminal when it needs credentials. Expect `Tunnel 'campus' is up.` If a destination does not answer, the message also names its port.
 
 ```sh
 th tunnel up campus --on office
@@ -50,7 +50,7 @@ If you rendered aliases to a separate file, use [the connection command for that
 th check cluster-office --no-login
 ```
 
-When the check passes, open an SSH session from the client. Verify the destination host key and sign in with your destination account if prompted. The alias runs the relay through SSH on an SSH holder, or directly on a local Linux holder.
+When the check passes, open an SSH session from the client. Verify the destination host key and sign in with your destination account if prompted. The alias runs the relay through SSH on a Lima or SSH holder, or directly on a local Linux holder.
 
 ```sh
 ssh cluster-office
@@ -76,9 +76,17 @@ From the client, inspect the VPN.
 th tunnel status campus
 ```
 
-The first line reads `campus on vm: up via th-campus`, `campus on vm: degraded via th-campus` or `campus on vm: down` in this example. A healthy namespace-mode VPN appends ` (namespace)` to the `up` line. For a running VPN, lines for the routed hosts and destination ports follow. Each port line ends in `ok` or `no response`. If it prints `vm: unreachable`, start or reconnect the holder first. For any other state, see [Troubleshooting](troubleshooting.md).
+The first line reads `campus on vm: up via th-campus`, `campus on vm: degraded via th-campus` or `campus on vm: down` in this example. A healthy namespace-mode VPN appends ` (namespace)` to the `up` line. For a running VPN, lines for the routed hosts and destination ports follow. Each port line ends in `ok`, `refused` or `no response`. If it prints `vm: unreachable`, start or reconnect the holder first. For any other state, see [Troubleshooting](troubleshooting.md).
 
-If the VPN is `down`, or `degraded` with a port at `no response`, check for the cause before renewing. For OpenVPN, [recover the password helper or restart the tunnel](#recover-or-restart-openvpn). For AnyConnect and GlobalProtect, the command below starts a VPN that is down and replaces one that is running. Use it also to pick up newly configured hosts.
+The first line describes the tunnel and the port lines describe your servers. A server that is down or has moved does not change the tunnel's state.
+
+- **`up` with a port at `no response` or `refused`:** if another port answers, the tunnel works and the problem is that server. Signing in again will not help.
+- **`up`, with `traffic not confirmed`:** no server answered, not even with a refusal, so TunnelHolder cannot tell whether the servers or the VPN are at fault. [Find out which](troubleshooting.md#traffic-not-confirmed).
+- **`degraded`:** the VPN runs, but its interface, routes or namespace helper is missing or could not be checked, or the VPN stopped passing traffic.
+
+In namespace mode, AnyConnect and GlobalProtect give TunnelHolder a second opinion. If no server answers within a second, it asks the DNS servers that the VPN supplied at sign-in and adds a `VPN DNS` line. An answer confirms the tunnel, so the problem is your server. If those servers answered when the VPN started and are silent now, the tunnel is `degraded` and needs a renewal. Only the VPN's private namespace gets routes to them, and SSH through the tunnel still reaches only the hosts you configured.
+
+If the VPN is `down` or `degraded`, check for the cause before renewing. For OpenVPN, [recover the password helper or restart the tunnel](#recover-or-restart-openvpn). For AnyConnect and GlobalProtect, the command below starts a VPN that is down and replaces one that is running. Use it also to pick up newly configured hosts.
 
 ```sh
 th tunnel up campus --on vm --replace
@@ -186,7 +194,7 @@ If the provider issues separate credentials for manual OpenVPN, have both the se
    routes = ["office"]
    ```
 
-   The same file is available as the [OpenVPN example](../examples/openvpn.toml). For an existing SSH holder, change its `kind` to `"ssh"` and add `ssh = "alice@holder.example.net"` using your holder's actual SSH target. For your Linux desktop, set the holder's `kind` to `"local"`. On an SSH or local holder, add `vpn_mode = "namespace"` to run without root. Point the destination's `routes` at your chosen holder and `tunnel` at the new tunnel. In the commands below, substitute your holder and tunnel names for `office` and `vpn`. The destination alias combines the destination and holder names, such as `server-office`.
+   The same file is available as the [OpenVPN example](../examples/openvpn.toml). For an existing SSH holder, change its `kind` to `"ssh"` and add `ssh = "alice@holder.example.net"` using your holder's actual SSH target. For your Linux desktop, set the holder's `kind` to `"local"`. Add `vpn_mode = "namespace"` to your holder's table to run the VPN without root. Point the destination's `routes` at your chosen holder and `tunnel` at the new tunnel. In the commands below, substitute your holder and tunnel names for `office` and `vpn`. The destination alias combines the destination and holder names, such as `server-office`.
 3. On the client, check the profile and configuration.
 
    ```sh
@@ -221,7 +229,7 @@ If this fails, reauthorize the holder's SSH key in its configured agent or renew
 ### Start and connect
 
 1. On a system-mode holder, OpenVPN installs host routes in the holder's shared routing table. Every account on that holder uses those routes. Choose namespace mode on Linux when the routes need to be private to the account running the VPN. If your system-mode holder prompts for sudo, read [OpenVPN start and sudo](#openvpn-start-and-sudo) before starting.
-2. In your client terminal, start OpenVPN. A profile with `auth-user-pass` asks for a username and a hidden password unless you configure the tunnel's `user` and `password_command`. Supply a separate one-time code when the profile has a `static-challenge`. Answer only in the terminal where you ran the command. If system mode asks for sudo, use the holder account's password. Expect `Tunnel 'vpn' is up.` or a degraded message naming ports that did not respond. For a refusal, see [OpenVPN troubleshooting](troubleshooting.md#openvpn).
+2. In your client terminal, start OpenVPN. A profile with `auth-user-pass` asks for a username and a hidden password unless you configure the tunnel's `user` and `password_command`. Supply a separate one-time code when the profile has a `static-challenge`. Answer only in the terminal where you ran the command. If system mode asks for sudo, use the holder account's password. Expect `Tunnel 'vpn' is up.` If a destination does not answer, the message also names its port. For a refusal, see [OpenVPN troubleshooting](troubleshooting.md#openvpn).
 
    ```sh
    th tunnel up vpn --on office

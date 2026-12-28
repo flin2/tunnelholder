@@ -192,7 +192,25 @@ def _ask(
     return _answers(reply, *records)
 
 
-def _safe_address(address: IPv4Address) -> bool:
+def liveness_query(host: str) -> tuple[int, bytes]:
+    """Return an ID and a query whose reply, whatever it says, proves a round trip."""
+    try:
+        wire = _wire_name(_name(host))
+    except ValueError:
+        wire = _wire_name((b"localhost",))
+    identifier = secrets.randbits(16)
+    return identifier, _HEADER.pack(identifier, 0x0100, 1, 0, 0, 0) + wire + _QUESTION
+
+
+def answers_query(packet: bytes, identifier: int) -> bool:
+    """Accept any reply to the query, including one that reports an error."""
+    if len(packet) < _HEADER.size:
+        return False
+    reply_id, flags, *_ = _HEADER.unpack_from(packet)
+    return reply_id == identifier and bool(flags & 0x8000)
+
+
+def safe_address(address: IPv4Address) -> bool:
     return address.packed[0] != 0 and not (
         address.is_loopback
         or address.is_link_local
@@ -217,7 +235,7 @@ def _lookup(
                 raise _ReplyError("The VPN DNS alias chain loops or is too long.")
             seen.add(target)
         if target in addresses:
-            if not all(_safe_address(address) for address in addresses[target]):
+            if not all(safe_address(address) for address in addresses[target]):
                 raise _ReplyError("The VPN DNS reply contains an unsafe IPv4 address.")
             return tuple(dict.fromkeys(map(str, addresses[target])))
         if target == name:
@@ -247,7 +265,7 @@ def resolve(
         addresses = tuple(dict.fromkeys(IPv4Address(server) for server in servers))
     except ValueError:
         raise _failure(first, "The VPN supplied an invalid IPv4 DNS server.") from None
-    if not all(_safe_address(address) for address in addresses):
+    if not all(safe_address(address) for address in addresses):
         raise _failure(first, "The VPN supplied an unsafe IPv4 DNS server.")
     if not hasattr(socket, "SO_BINDTODEVICE") or interface_problems(device):
         raise _failure(first, "DNS sockets cannot bind to the VPN interface.")

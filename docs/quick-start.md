@@ -64,7 +64,7 @@ th doctor
 
 ## Sign in and connect
 
-On the Mac, start the VPN. A managed Lima holder runs this step without a sudo password prompt. Complete sign-in and any MFA in the window that opens on the Mac. Look for `Tunnel 'campus' is up.` or a degraded message with the ports that failed to respond.
+On the Mac, start the VPN. A managed Lima holder runs this step without a sudo password prompt. Complete sign-in and any MFA in the window that opens on the Mac. Look for `Tunnel 'campus' is up.` If a destination does not answer, the message also names its port.
 
 ```sh
 th tunnel up campus
